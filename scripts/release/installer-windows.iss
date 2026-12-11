@@ -45,24 +45,30 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DisableWelcomePage=no
 
 [Languages]
-; 中文为默认语言（首个语言），英文保留供切换
+; 中文为默认语言（首个语言），英文保留供切换。
+; 部分 Inno Setup 发行包（如 CI 的 6.7.1）不再自带中文语言文件，缺失时回退为英文安装界面。
+#define ChineseMessagesFile CompilerPath + "Languages\ChineseSimplified.isl"
+#if FileExists(ChineseMessagesFile)
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+#if FileExists(ChineseMessagesFile)
 chinesesimplified.DesktopIcon=创建桌面快捷方式(&D)
-english.DesktopIcon=Create a &desktop shortcut
 chinesesimplified.AdditionalShortcuts=附加快捷方式：
-english.AdditionalShortcuts=Additional shortcuts:
 chinesesimplified.BackendShortcut=启动 Godot AI Agent 后端
-english.BackendShortcut=Godot AI Agent Backend
 chinesesimplified.UserGuideShortcut=使用说明
-english.UserGuideShortcut=User Guide
 chinesesimplified.UninstallShortcut=卸载 {#AppName}
-english.UninstallShortcut=Uninstall {#AppName}
 chinesesimplified.LaunchBackend=立即启动后端
-english.LaunchBackend=Launch backend now
 chinesesimplified.ImportPluginShortcut=导入插件到 Godot 项目
+#endif
+english.DesktopIcon=Create a &desktop shortcut
+english.AdditionalShortcuts=Additional shortcuts:
+english.BackendShortcut=Godot AI Agent Backend
+english.UserGuideShortcut=User Guide
+english.UninstallShortcut=Uninstall {#AppName}
+english.LaunchBackend=Launch backend now
 english.ImportPluginShortcut=Import plugin into a Godot project
 
 [Tasks]

@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from modules.tool.policy_sensitive import SensitivePolicy
 
@@ -125,7 +125,8 @@ class PathSandbox:
 
 
 def normalize_program(argv0: str) -> str:
-    name = Path(argv0).name.lower()
+    # 同时接受 POSIX 与 Windows 分隔符：Windows 路径在 Linux CI 上也要能正确取 basename。
+    name = PureWindowsPath(argv0).name.lower()
     return name.removesuffix(".exe") or name
 
 

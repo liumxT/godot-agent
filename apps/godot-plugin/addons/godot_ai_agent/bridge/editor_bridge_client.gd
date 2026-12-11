@@ -120,8 +120,13 @@ func poll(delta: float) -> void:
 	elif peer_state == WebSocketPeer.STATE_CLOSED:
 		var code := _peer.get_close_code()
 		var reason := _peer.get_close_reason()
-		if code == 0:
-			code = ConnectionState.CLOSE_SERVER_ERROR
+		if code <= 0:
+			# 握手阶段被拒绝/重置时没有关闭码。各平台（Linux 立即 RST、Windows 等待超时）
+			# 表现不同，统一按握手失败 4408 处理，保证连接失败语义一致且可退避重连。
+			if _state == ConnectionState.CONNECTING:
+				code = ConnectionState.CLOSE_HANDSHAKE_TIMEOUT
+			else:
+				code = ConnectionState.CLOSE_SERVER_ERROR
 		_handle_close(code, reason)
 
 

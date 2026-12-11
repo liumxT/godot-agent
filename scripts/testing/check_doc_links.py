@@ -181,8 +181,9 @@ def _resolve_case_sensitive(base: Path, relative: str) -> Path | None:
 
 def check_file(path: Path, root: Path, report: LinkReport) -> None:
     try:
-        text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError, OSError:
+        # 非法字节按替换字符处理：链接提取不依赖原文精确性，且需兼容本地 GBK 遗留文档。
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return
     report.scanned_files += 1
     for line, target in extract_links(text):
