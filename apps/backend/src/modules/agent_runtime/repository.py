@@ -251,6 +251,36 @@ class AgentPlanRepository(BaseRepository[AgentPlanModel]):
             .limit(1)
         )
 
+    async def latest_active_for_instance(self, instance_id: str) -> AgentPlanModel | None:
+        return await self.session.scalar(
+            select(AgentPlanModel)
+            .where(
+                AgentPlanModel.agent_instance_id == instance_id,
+                AgentPlanModel.status == PLAN_ACTIVE,
+            )
+            .order_by(AgentPlanModel.created_at.desc())
+            .limit(1)
+        )
+
+    async def list_active_for_instance(self, instance_id: str) -> list[AgentPlanModel]:
+        rows = await self.session.scalars(
+            select(AgentPlanModel)
+            .where(
+                AgentPlanModel.agent_instance_id == instance_id,
+                AgentPlanModel.status == PLAN_ACTIVE,
+            )
+            .order_by(AgentPlanModel.created_at.desc())
+        )
+        return list(rows)
+
+    async def list_by_execution(self, execution_id: str) -> list[AgentPlanModel]:
+        rows = await self.session.scalars(
+            select(AgentPlanModel)
+            .where(AgentPlanModel.execution_id == execution_id)
+            .order_by(AgentPlanModel.plan_version)
+        )
+        return list(rows)
+
 
 class AgentStepRepository(BaseRepository[AgentStepModel]):
     model = AgentStepModel
@@ -276,6 +306,15 @@ class AgentStepRepository(BaseRepository[AgentStepModel]):
             .order_by(AgentStepModel.step_number)
         )
         return list(rows)
+
+    async def reassign_execution(self, plan_id: str, execution_id: str) -> int:
+        result = await self.session.execute(
+            update(AgentStepModel)
+            .where(AgentStepModel.plan_id == plan_id)
+            .values(execution_id=execution_id)
+            .execution_options(synchronize_session=False)
+        )
+        return int(result.rowcount or 0)
 
     async def compare_and_set_status(
         self,

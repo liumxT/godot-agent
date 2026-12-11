@@ -22,6 +22,9 @@ from modules.model_gateway.models import (
 )
 from modules.model_gateway.registry import ModelRegistryService, ModelView, ProviderView
 
+ROUTING_MODE_SINGLE_MODEL = "single_model"
+ROUTING_MODES = frozenset({ROUTING_MODE_SINGLE_MODEL})
+
 COST_PREFERENCE_CHEAPEST = "cheapest"
 COST_PREFERENCE_BALANCED = "balanced"
 COST_PREFERENCE_QUALITY = "quality"
@@ -62,8 +65,25 @@ class ModelRoutingResult:
 
 
 class ModelRoutingService:
-    def __init__(self, registry: ModelRegistryService) -> None:
+    def __init__(
+        self,
+        registry: ModelRegistryService,
+        *,
+        mode: str = ROUTING_MODE_SINGLE_MODEL,
+        default_model_key: str | None = None,
+    ) -> None:
+        if mode not in ROUTING_MODES:
+            raise ValidationFailed("路由模式非法", details={"mode": mode})
         self._registry = registry
+        self._mode = mode
+        self._default_model_key = default_model_key
+
+    async def select_default(self) -> ModelRoutingResult:
+        """固定单模型选择：只解析配置的唯一模型，不做自动降级。"""
+
+        if not self._default_model_key:
+            raise ModelUnavailable("未配置固定模型", details={"mode": self._mode})
+        return await self.select(ModelRoutingRequest(requested_model=self._default_model_key))
 
     async def select(self, request: ModelRoutingRequest) -> ModelRoutingResult:
         self._validate(request)

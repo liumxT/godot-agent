@@ -6,6 +6,8 @@ extends RefCounted
 
 
 var port := 0
+## 已接收请求记录（method / path / body），供审批与恢复用例断言。
+var requests: Array = []
 
 var _server := TCPServer.new()
 var _clients: Array = []
@@ -23,6 +25,28 @@ func start(port_hint: int = 0) -> int:
 
 func set_json(path: String, status: int, body: String) -> void:
 	_responses[path] = {"status": status, "body": body}
+
+
+## 按 HTTP 方法登记响应；同一路径的 GET/POST 可返回不同内容。
+func set_json_for(method: String, path: String, status: int, body: String) -> void:
+	_responses["%s %s" % [method.to_upper(), path]] = {"status": status, "body": body}
+
+
+func _lookup_response(method: String, path: String) -> Dictionary:
+	var key := "%s %s" % [method, path]
+	if _responses.has(key):
+		return _responses[key]
+	if _responses.has(path):
+		return _responses[path]
+	var query_index := path.find("?")
+	if query_index >= 0:
+		var bare := path.substr(0, query_index)
+		var bare_key := "%s %s" % [method, bare]
+		if _responses.has(bare_key):
+			return _responses[bare_key]
+		if _responses.has(bare):
+			return _responses[bare]
+	return {"status": 404, "body": "{}"}
 
 
 func stop() -> void:
@@ -54,10 +78,15 @@ func poll() -> void:
 		if str(client["buffer"]).find("\r\n\r\n") == -1:
 			alive.append(client)
 			continue
-		var request_line := str(client["buffer"]).split("\r\n")[0]
+		var raw := str(client["buffer"])
+		var request_line := raw.split("\r\n")[0]
 		var parts := request_line.split(" ")
+		var method := parts[0].to_upper() if parts.size() > 0 else "GET"
 		var path := parts[1] if parts.size() > 1 else "/"
-		var spec: Dictionary = _responses.get(path, {"status": 404, "body": "{}"})
+		var body_start := raw.find("\r\n\r\n")
+		var request_body := raw.substr(body_start + 4) if body_start >= 0 else ""
+		requests.append({"method": method, "path": path, "body": request_body})
+		var spec: Dictionary = _lookup_response(method, path)
 		var body := str(spec["body"])
 		var response := "HTTP/1.1 %d OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % [
 			int(spec["status"]), body.to_utf8_buffer().size(), body,

@@ -16,7 +16,7 @@ const SCRIPT_PATH := "res://addons/godot_ai_agent/runtime/runtime_bridge.gd"
 const ENV_BACKEND_URL := "GODOT_AI_BACKEND_URL"
 const ENV_CREDENTIALS := "GODOT_AI_RUNTIME_CREDENTIALS"
 const DEFAULT_CREDENTIALS_PATH := "user://godot_ai_agent/runtime_credentials.json"
-const DEFAULT_BACKEND_URL := "http://127.0.0.1:8765"
+const DEFAULT_BACKEND_URL := "http://127.0.0.1:8877"
 const RUNTIME_ENDPOINT := "/api/v1/ws/runtime"
 
 const REPORT_ACTION := "bridge.runtime.report"

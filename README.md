@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-E0 已完成并通过验收，当前进入 E1 Backend Core。整体进度见
-[项目进度表](docs/00-project/progress.md)。
+E0–E12 已全部完成并通过验收，当前版本 1.0.0（GA），试点增强 P0–P7 已完成。
+整体进展与各阶段完成度见 [项目总览与阶段完成度](docs/00-project/project-overview.md)。
 
 - [x] 技术栈决策（ADR-001 … ADR-007）
 - [x] E0-T01 仓库初始化
@@ -49,11 +49,13 @@ config/                  分环境配置
 
 ## 文档
 
-- [项目设计说明书](Godot%20AI%20Agent%20完整项目设计说明书.md)
-- [开发实施计划](Godot%20AI%20Agent%20完整开发实施计划.md)
-- [测试与质量保证计划](Godot%20AI%20Agent%20全项目测试与质量保证计划.md)
-- [全局实施蓝图](实施蓝图.md)
-- [E0–E12 阶段细分](完整开发计划细分/)
+- [文档索引](docs/README.md)
+- [项目总览与 E0–E12 完成度](docs/00-project/project-overview.md)
+- [项目设计说明书](docs/02-architecture/project-design-spec.md)
+- [全局实施蓝图](docs/02-architecture/implementation-blueprint.md)
+- [开发实施计划](docs/00-project/development-implementation-plan.md)
+- [测试与质量保证计划](docs/04-testing/test-and-quality-plan.md)
+- [E0–E12 阶段计划](docs/00-project/plans/)
 
 ## 开发约定
 

@@ -22,6 +22,7 @@ from app.api.deps import enforce_rate_limit, require_action, require_authenticat
 from config.settings import Environment, Settings
 from core.diagnostics import recent_errors
 from core.errors import AppError, PermissionDenied
+from core.lifecycle.report import ShutdownReport
 from core.logging import LOG_FILE_NAME, get_logger
 from core.security.principal import ACTION_DIAGNOSTICS_READ
 from infrastructure.database.backup import BackupService
@@ -117,6 +118,7 @@ async def _build_summary(request: Request) -> dict[str, object]:
             "started_at": started_at.isoformat() if started_at else None,
             "uptime_seconds": _uptime_seconds(started_at),
         },
+        "shutdown": _shutdown_summary(lifecycle.manager.last_shutdown_report),
         "database": {"status": database_status, "revision": revision},
         "migration": {
             "current": revision,
@@ -222,6 +224,14 @@ async def _backup_summary(service: object) -> dict[str, object]:
 
 def _log_file(settings: Settings) -> Path:
     return Path(settings.log_dir) / LOG_FILE_NAME
+
+
+def _shutdown_summary(report: ShutdownReport | None) -> dict[str, object]:
+    """诊断可查的关闭结果；`degraded` 为 True 时等价于 ``shutdown_degraded``。"""
+
+    if report is None:
+        return {"degraded": False, "report": None}
+    return {"degraded": report.degraded, "report": report.to_dict()}
 
 
 def _uptime_seconds(started_at: datetime | None) -> float | None:

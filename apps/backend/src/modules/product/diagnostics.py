@@ -31,6 +31,15 @@ from modules.product.repository import (
 )
 
 ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|/Users/|/home/|/root/|/var/|/opt/)")
+# 形如 password=pw / api_key: xxx 的内联密钥赋值，可能夹在长文本中。
+SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b(api[_-]?key|secret|token|password|passwd|pwd|credential|"
+    r"private[_-]?key|access[_-]?key)\b\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+# 文本中任意位置的绝对路径（Windows 盘符或常见类 Unix 根目录）。
+INLINE_ABSOLUTE_PATH = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'<>|]+|/(?:Users|home|root|var|opt|tmp|etc|mnt)/[^\s\"'<>|]+)"
+)
 MAX_TEXT = 2000
 
 ERROR_CATALOG: dict[str, dict[str, str]] = {
@@ -38,31 +47,31 @@ ERROR_CATALOG: dict[str, dict[str, str]] = {
         "category": "installation",
         "message": "安装前检查未通过",
         "recovery": "根据检查项修复目录、权限或磁盘空间后重试",
-        "docs": "docs/04-operations/runbooks.md#安装失败",
+        "docs": "docs/07-operations/runbooks.md#安装失败",
     },
     "UPDATE_SIGNATURE_INVALID": {
         "category": "update",
         "message": "更新包签名无效",
         "recovery": "只使用官方渠道发布并签名的更新包；不要绕过签名校验",
-        "docs": "docs/04-operations/runbooks.md#更新失败",
+        "docs": "docs/07-operations/runbooks.md#更新失败",
     },
     "UPDATE_NOT_APPROVED": {
         "category": "update",
         "message": "更新未经过用户确认",
         "recovery": "在确认更新计划后重新批准安装",
-        "docs": "docs/04-operations/runbooks.md#更新失败",
+        "docs": "docs/07-operations/runbooks.md#更新失败",
     },
     "MIGRATION_BACKUP_MISSING": {
         "category": "migration",
         "message": "数据库迁移缺少备份",
         "recovery": "先创建数据库备份，再执行迁移",
-        "docs": "docs/04-operations/runbooks.md#迁移失败",
+        "docs": "docs/07-operations/runbooks.md#迁移失败",
     },
     "RECOVERY_UNKNOWN_STATE": {
         "category": "recovery",
         "message": "系统存在 UNKNOWN 状态",
         "recovery": "先完成状态检查与人工核实，再执行恢复",
-        "docs": "docs/04-operations/runbooks.md#恢复",
+        "docs": "docs/07-operations/runbooks.md#恢复",
     },
     "PROTOCOL_INCOMPATIBLE": {
         "category": "compatibility",
@@ -82,11 +91,29 @@ ERROR_CATALOG: dict[str, dict[str, str]] = {
         "recovery": "在设置中选择当前 Provider 实际可用的模型；系统不会静默替换",
         "docs": "docs/05-product/user-guide.md#模型配置",
     },
+    "MODEL_AUTH_ERROR": {
+        "category": "model",
+        "message": "模型 Key 无效或已失效",
+        "recovery": "在连接面板重新保存正确的 API Key；并检查是否仍有旧环境变量覆盖",
+        "docs": "docs/05-product/usage-manual.md#deepseek-接入",
+    },
+    "MODEL_QUOTA_EXCEEDED": {
+        "category": "model",
+        "message": "模型账户余额不足",
+        "recovery": "前往 Provider 控制台充值或更换可用 Key 后重试",
+        "docs": "docs/05-product/usage-manual.md#deepseek-接入",
+    },
+    "MODEL_RATE_LIMITED": {
+        "category": "model",
+        "message": "模型调用被限流",
+        "recovery": "稍后重试；持续出现时降低并发或检查账户限额",
+        "docs": "docs/05-product/usage-manual.md#deepseek-接入",
+    },
     "DATABASE_CORRUPTED": {
         "category": "database",
         "message": "数据库完整性检查失败",
         "recovery": "停止 Backend，使用最近恢复点恢复数据库",
-        "docs": "docs/04-operations/runbooks.md#数据库恢复",
+        "docs": "docs/07-operations/runbooks.md#数据库恢复",
     },
 }
 
@@ -104,6 +131,8 @@ def redact_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [redact_value(item) for item in value]
     if isinstance(value, str):
+        value = SECRET_ASSIGNMENT.sub(lambda match: f"{match.group(1)}=<redacted>", value)
+        value = INLINE_ABSOLUTE_PATH.sub("<path>", value)
         if SECRET_VALUE_PATTERN.search(value):
             return "<redacted>"
         if ABSOLUTE_PATH.match(value):
@@ -111,6 +140,21 @@ def redact_value(value: Any) -> Any:
         if len(value) > MAX_TEXT:
             return value[:MAX_TEXT] + "…<truncated>"
     return value
+
+
+def contains_secret(value: Any) -> bool:
+    """检测（脱敏前的）文本中是否含有密钥类内容，用于如实标注。"""
+
+    if isinstance(value, Mapping):
+        return any(
+            SECRET_KEY_PATTERN.search(str(key)) or contains_secret(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(contains_secret(item) for item in value)
+    if isinstance(value, str):
+        return bool(SECRET_VALUE_PATTERN.search(value) or SECRET_ASSIGNMENT.search(value))
+    return False
 
 
 def error_entry(code: str) -> dict[str, str]:
@@ -121,7 +165,7 @@ def error_entry(code: str) -> dict[str, str]:
             "category": "unknown",
             "message": "未登记错误码",
             "recovery": "导出支持包并联系技术支持",
-            "docs": "docs/04-operations/runbooks.md",
+            "docs": "docs/07-operations/runbooks.md",
         }
     return {"code": code, **entry}
 
@@ -140,7 +184,8 @@ class DiagnosticsService:
         *,
         logs: Iterable[str] = (),
     ) -> dict[str, Any]:
-        sanitized_logs = [redact_value(line) for line in logs][:500]
+        log_lines = list(logs)
+        sanitized_logs = [redact_value(line) for line in log_lines][:500]
         summary = {
             "product": redact_value(context.get("product", {})),
             "environment": redact_value(context.get("environment", {})),
@@ -156,11 +201,20 @@ class DiagnosticsService:
                 "absolute_paths": True,
             },
         }
+        has_secrets = contains_secret(
+            {
+                "product": context.get("product", {}),
+                "environment": context.get("environment", {}),
+                "compatibility": context.get("compatibility", {}),
+                "installation": context.get("installation", {}),
+                "recent_errors": context.get("recent_errors", []),
+            }
+        ) or contains_secret(log_lines)
         return {
             "bundle": summary,
             "requires_user_confirmation": True,
             "contains_project_source": False,
-            "contains_secrets": False,
+            "contains_secrets": has_secrets,
         }
 
     async def export_bundle(
@@ -212,8 +266,8 @@ class DiagnosticsService:
             "path": str(target),
             "sha256": digest,
             "sections": list(prepared["bundle"]),
-            "contains_project_source": False,
-            "contains_secrets": False,
+            "contains_project_source": prepared["contains_project_source"],
+            "contains_secrets": prepared["contains_secrets"],
         }
 
     async def list_bundles(self) -> list[dict[str, Any]]:

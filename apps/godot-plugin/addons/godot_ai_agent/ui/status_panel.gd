@@ -8,8 +8,12 @@ var _backend_status: Label
 var _version_status: Label
 
 
-func _ready() -> void:
+func _init() -> void:
+	# 必须在加入 Dock 之前设置名称，Godot 用控件名作为标签标题
 	name = "Godot AI Agent"
+
+
+func _ready() -> void:
 	custom_minimum_size = Vector2(260, 0)
 	_build_ui()
 

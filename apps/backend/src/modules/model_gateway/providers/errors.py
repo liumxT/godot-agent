@@ -12,6 +12,7 @@ from enum import Enum
 
 class ProviderErrorCategory(str, Enum):
     AUTH_ERROR = "AUTH_ERROR"
+    QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
     RATE_LIMIT = "RATE_LIMIT"
     PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
     NETWORK_ERROR = "NETWORK_ERROR"

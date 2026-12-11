@@ -220,9 +220,10 @@ class AgentControlService:
             payload={"actor": actor, "approval_id": approval_id},
             execution_id=execution.execution_id if execution is not None else None,
         )
+        # 恢复不开新 Execution 的复用：旧 Execution 保持 PAUSED，由 Loop 在下一次 run
+        # 时创建新的 Execution（见 execution.py 模块文档）。此处若把旧 Execution 重新
+        # 置为 RUNNING，会与 Loop 新建的 Execution 并存，导致重复执行与指标虚高。
         view = await self._lifecycle.resume(instance_id)
-        if execution is not None and execution.status == EXECUTION_PAUSED:
-            await self._executions.transition(execution.execution_id, EXECUTION_RUNNING)
         return view
 
     # ---- Cancel / Stop ----

@@ -33,11 +33,13 @@ def _str(description: str) -> dict[str, Any]:
 
 
 _SCENE = _str("场景资源路径（res:// 开头）")
-_NODE = _str("节点路径（相对场景根节点，如 Player/Sprite2D）")
+_FILE_PATH = _str("项目内文件或目录路径（res:// 开头）")
+_NODE = _str("节点路径（相对场景根节点，如 父节点/子节点）")
 
 __all__ = [
     "ASSET_TOOLS",
     "BUILTIN_TOOLS",
+    "COMMAND_TOOLS",
     "FILE_TOOLS",
     "GODOT_TOOLS",
     "ToolSpec",
@@ -250,7 +252,24 @@ GODOT_TOOLS: tuple[ToolSpec, ...] = (
         "ANIMATION",
         "为动画添加轨道",
         _obj(
-            {"node_path": _NODE, "animation_name": _str("动画名"), "track_type": _str("轨道类型")},
+            {
+                "node_path": _NODE,
+                "animation_name": _str("动画名"),
+                "track_type": {
+                    "type": "string",
+                    "description": "轨道类型",
+                    "enum": [
+                        "value",
+                        "position_3d",
+                        "rotation_3d",
+                        "scale_3d",
+                        "method",
+                        "bezier",
+                        "audio",
+                        "animation",
+                    ],
+                },
+            },
             ("node_path", "animation_name", "track_type"),
         ),
     ),
@@ -264,7 +283,10 @@ GODOT_TOOLS: tuple[ToolSpec, ...] = (
         "godot.tilemap.get_cells",
         "TILEMAP",
         "读取图层单元",
-        _obj({"node_path": _NODE, "layer": {"type": "integer"}}, ("node_path",)),
+        _obj(
+            {"node_path": _NODE, "layer": {"type": "integer", "minimum": 0}},
+            ("node_path",),
+        ),
     ),
     _write(
         "godot.tilemap.set_cells",
@@ -273,8 +295,29 @@ GODOT_TOOLS: tuple[ToolSpec, ...] = (
         _obj(
             {
                 "node_path": _NODE,
-                "layer": {"type": "integer"},
-                "cells": {"type": "array", "items": {"type": "object"}},
+                "layer": {"type": "integer", "minimum": 0},
+                "cells": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": _obj(
+                        {
+                            "coords": {
+                                "type": "array",
+                                "items": {"type": "integer"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                            "source_id": {"type": "integer"},
+                            "atlas_coords": {
+                                "type": "array",
+                                "items": {"type": "integer"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                        },
+                        ("coords",),
+                    ),
+                },
             },
             ("node_path", "cells"),
         ),
@@ -310,12 +353,29 @@ GODOT_TOOLS: tuple[ToolSpec, ...] = (
 
 
 FILE_TOOLS: tuple[ToolSpec, ...] = (
-    _read("file.read", "FILE_SYSTEM", "读取项目内文本文件", _obj({"path": _SCENE}, ("path",))),
+    _read(
+        "file.read",
+        "FILE_SYSTEM",
+        "读取项目内文本文件；大文件用 offset/limit 分页，单次最多返回 12000 字符",
+        _obj(
+            {
+                "path": _FILE_PATH,
+                "offset": {"type": "integer", "minimum": 0, "description": "起始字符偏移"},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12000,
+                    "description": "本次读取字符数",
+                },
+            },
+            ("path",),
+        ),
+    ),
     _read(
         "file.list",
         "FILE_SYSTEM",
         "列出项目目录",
-        _obj({"path": _SCENE, "recursive": {"type": "boolean"}}),
+        _obj({"path": _FILE_PATH, "recursive": {"type": "boolean"}}),
     ),
     _read(
         "file.search",
@@ -323,7 +383,7 @@ FILE_TOOLS: tuple[ToolSpec, ...] = (
         "在项目文件中搜索文本",
         _obj(
             {
-                "path": _SCENE,
+                "path": _FILE_PATH,
                 "pattern": _str("搜索文本或正则"),
                 "regex": {"type": "boolean"},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 200},
@@ -335,13 +395,13 @@ FILE_TOOLS: tuple[ToolSpec, ...] = (
         "file.create",
         "FILE_SYSTEM",
         "创建新文件（已存在则失败）",
-        _obj({"path": _SCENE, "content": {"type": "string"}}, ("path", "content")),
+        _obj({"path": _FILE_PATH, "content": {"type": "string"}}, ("path", "content")),
     ),
     _write(
         "file.write",
         "FILE_SYSTEM",
         "覆盖写入文本文件",
-        _obj({"path": _SCENE, "content": {"type": "string"}}, ("path", "content")),
+        _obj({"path": _FILE_PATH, "content": {"type": "string"}}, ("path", "content")),
     ),
     _write(
         "file.patch",
@@ -349,7 +409,7 @@ FILE_TOOLS: tuple[ToolSpec, ...] = (
         "按精确文本替换修改文件",
         _obj(
             {
-                "path": _SCENE,
+                "path": _FILE_PATH,
                 "old_text": {"type": "string", "minLength": 1},
                 "new_text": {"type": "string"},
                 "expected_replacements": {"type": "integer", "minimum": 1},
@@ -361,22 +421,51 @@ FILE_TOOLS: tuple[ToolSpec, ...] = (
         "file.move",
         "FILE_SYSTEM",
         "移动文件",
-        _obj({"path": _SCENE, "destination": _SCENE}, ("path", "destination")),
+        _obj({"path": _FILE_PATH, "destination": _FILE_PATH}, ("path", "destination")),
     ),
     _write(
         "file.rename",
         "FILE_SYSTEM",
         "重命名文件",
-        _obj({"path": _SCENE, "new_name": _str("新文件名")}, ("path", "new_name")),
+        _obj({"path": _FILE_PATH, "new_name": _str("新文件名")}, ("path", "new_name")),
     ),
     _write(
         "file.delete",
         "FILE_SYSTEM",
         "删除文件",
-        _obj({"path": _SCENE}, ("path",)),
+        _obj({"path": _FILE_PATH}, ("path",)),
     ),
-    _read("file.hash", "FILE_SYSTEM", "计算文件 SHA-256", _obj({"path": _SCENE}, ("path",))),
-    _read("file.stat", "FILE_SYSTEM", "读取文件元信息", _obj({"path": _SCENE}, ("path",))),
+    _read("file.hash", "FILE_SYSTEM", "计算文件 SHA-256", _obj({"path": _FILE_PATH}, ("path",))),
+    _read("file.stat", "FILE_SYSTEM", "读取文件元信息", _obj({"path": _FILE_PATH}, ("path",))),
+)
+
+
+COMMAND_TOOLS: tuple[ToolSpec, ...] = (
+    ToolSpec(
+        name="project.run_command",
+        category="COMMAND",
+        description=(
+            "在项目根目录执行白名单命令（需审批，带超时与输出截断）。"
+            "允许前缀：godot --headless --check-only（可带 --path . 与 --script res://...）；"
+            "git status/diff/log/show/branch/rev-parse/ls-files（仅当项目是 git 仓库时）。"
+        ),
+        risk_level="R3",
+        input_schema=_obj(
+            {
+                "command": _str("命令文本，必须命中白名单前缀"),
+                "cwd": {"type": "string", "description": "工作目录（项目内相对路径）"},
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 120,
+                },
+            },
+            ("command",),
+        ),
+        permissions=("project.write",),
+        capabilities=("EXTERNAL_CALL",),
+        timeout_seconds=120,
+    ),
 )
 
 
@@ -480,7 +569,7 @@ ASSET_TOOLS: tuple[ToolSpec, ...] = (
             {
                 "asset_id": _str("资产 ID"),
                 "version_id": _str("资产版本 ID"),
-                "target_path": _SCENE,
+                "target_path": _FILE_PATH,
             },
             ("asset_id", "version_id", "target_path"),
         ),
@@ -490,7 +579,7 @@ ASSET_TOOLS: tuple[ToolSpec, ...] = (
 )
 
 
-BUILTIN_TOOLS: tuple[ToolSpec, ...] = GODOT_TOOLS + FILE_TOOLS + ASSET_TOOLS
+BUILTIN_TOOLS: tuple[ToolSpec, ...] = GODOT_TOOLS + FILE_TOOLS + COMMAND_TOOLS + ASSET_TOOLS
 
 
 async def ensure_builtin_tools(registry: ToolRegistryService) -> tuple[int, int]:

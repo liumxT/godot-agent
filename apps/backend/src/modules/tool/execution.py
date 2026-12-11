@@ -12,7 +12,8 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -30,6 +31,7 @@ from core.logging import get_logger, log_event
 from core.security.tokens import ensure_utc, utcnow
 from infrastructure.database.service import DatabaseService
 from infrastructure.database.transaction import transaction
+from modules.changeset.models import CHANGESET_APPROVED
 from modules.changeset.service import ChangeSetService
 from modules.tool.adapters import (
     AdapterResult,
@@ -164,6 +166,14 @@ class ToolExecutionView:
     created_at: datetime
 
 
+@dataclass(slots=True)
+class _IdempotencyLock:
+    """同一幂等键的进程内串行锁；``users`` 用于在无人使用时回收。"""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 def _view(entity: ToolExecutionModel) -> ToolExecutionView:
     return ToolExecutionView(
         execution_id=entity.execution_id,
@@ -224,6 +234,27 @@ class ToolExecutionService:
         self._risk = risk_policy or ToolRiskPolicy()
         self._clock = clock
         self._logger = get_logger("backend.tool")
+        # 幂等键查重与创建必须串行，否则并发重复提交会各自看到空记录并重复执行。
+        self._idempotency_locks: dict[tuple[str, str], _IdempotencyLock] = {}
+        self._idempotency_guard = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _serialize_idempotency(self, project_id: str, idempotency_key: str):
+        key = (project_id, idempotency_key)
+        async with self._idempotency_guard:
+            entry = self._idempotency_locks.get(key)
+            if entry is None:
+                entry = _IdempotencyLock()
+                self._idempotency_locks[key] = entry
+            entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            async with self._idempotency_guard:
+                entry.users -= 1
+                if entry.users <= 0:
+                    self._idempotency_locks.pop(key, None)
 
     async def execute(
         self,
@@ -240,12 +271,15 @@ class ToolExecutionService:
             )
 
         if request.idempotency_key:
-            existing = await self._find_by_idempotency_key(request)
-            if existing is not None:
-                resolved = await self._resolve_existing(existing)
-                if resolved is not None:
-                    return resolved
-        elif tool.idempotency_policy == IDEMPOTENCY_KEYED:
+            async with self._serialize_idempotency(request.project_id, request.idempotency_key):
+                existing = await self._find_by_idempotency_key(request)
+                if existing is not None:
+                    resolved = await self._resolve_existing(existing)
+                    if resolved is not None:
+                        return resolved
+                return await self._run_new(request, tool, agent_policy=agent_policy)
+
+        if tool.idempotency_policy == IDEMPOTENCY_KEYED:
             raise ValidationFailed(
                 "该工具要求 idempotency_key",
                 details={"tool_id": tool.tool_id, "tool_name": tool.name},
@@ -491,6 +525,19 @@ class ToolExecutionService:
                 error_code="TOOL_EXECUTION_TIMEOUT",
                 error_message=f"工具执行超过 {tool.timeout_seconds} 秒",
             )
+        except asyncio.CancelledError:
+            # 已开始执行但被取消：副作用状态未知，记录 UNKNOWN 后沿既有核验路径处理。
+            try:
+                await asyncio.shield(self._mark_cancelled(context.execution_id))
+            except Exception:  # noqa: BLE001 - 记录失败不能掩盖取消语义
+                log_event(
+                    self._logger,
+                    logging.WARNING,
+                    "tool_execution_cancel_mark_failed",
+                    component="tool",
+                    error_code="TOOL_CANCEL_MARK_FAILED",
+                )
+            raise
         except Exception as exc:  # noqa: BLE001 - 发送后异常无法判断副作用，必须记 UNKNOWN
             return AdapterResult(
                 status=EXECUTION_UNKNOWN,
@@ -532,6 +579,11 @@ class ToolExecutionService:
             raise PermissionDenied(
                 "ChangeSet 不属于该项目",
                 details={"reasons": ["CHANGESET_PROJECT_MISMATCH"]},
+            )
+        if changeset.status != CHANGESET_APPROVED:
+            raise PermissionDenied(
+                "ChangeSet 尚未审批通过，写操作不会执行",
+                details={"reasons": ["CHANGESET_NOT_APPROVED"], "status": changeset.status},
             )
 
     async def _record_audit(
@@ -611,6 +663,20 @@ class ToolExecutionService:
             entity.error_code = getattr(exc, "code", None) or "TOOL_EXECUTION_FAILED"
             entity.error_message = str(exc)[:512] or None
             entity.verification_status = verification_status
+            entity.completed_at = self._clock()
+            entity.updated_at = self._clock()
+            await session.flush()
+
+    async def _mark_cancelled(self, execution_id: str) -> None:
+        """执行中被取消：仅把已进入 EXECUTING 的记录标记 UNKNOWN，交由既有核验路径。"""
+
+        async with self._database.session() as session, transaction(session):
+            entity = await ToolExecutionRepository(session).get(execution_id)
+            if entity is None or entity.status != EXECUTION_EXECUTING:
+                return
+            entity.status = EXECUTION_UNKNOWN
+            entity.error_code = "TOOL_EXECUTION_CANCELLED"
+            entity.error_message = "工具执行被取消，外部副作用状态未知"
             entity.completed_at = self._clock()
             entity.updated_at = self._clock()
             await session.flush()

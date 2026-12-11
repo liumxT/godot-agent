@@ -14,6 +14,7 @@ from bootstrap.service_registry import ServiceRegistry
 from config.settings import Settings, load_settings
 from core.errors import MigrationError
 from core.events.registry import EventRegistry
+from core.lifecycle.report import ShutdownOverallStatus, ShutdownReport, utc_now
 from core.lifecycle.states import LifecycleState
 from infrastructure.database import health as database_health
 from infrastructure.database.backup import BackupService
@@ -32,6 +33,20 @@ def _settings(tmp_path: Path) -> Settings:
 
 def _lifecycle(state: LifecycleState) -> SimpleNamespace:
     return SimpleNamespace(state=state)
+
+
+def _lifecycle_with_report(state: LifecycleState, report: ShutdownReport | None) -> SimpleNamespace:
+    return SimpleNamespace(state=state, manager=SimpleNamespace(last_shutdown_report=report))
+
+
+def _shutdown_report(overall: ShutdownOverallStatus) -> ShutdownReport:
+    now = utc_now()
+    return ShutdownReport(
+        overall_status=overall,
+        started_at=now,
+        finished_at=now,
+        duration_ms=1,
+    )
 
 
 @pytest.fixture()
@@ -141,3 +156,33 @@ async def test_missing_config_degrades(ready_services) -> None:
     report = await collect_health(_lifecycle(LifecycleState.RUNNING), services)
 
     assert report.status is HealthStatus.DEGRADED
+
+
+async def test_degraded_shutdown_report_exposes_marker(ready_services) -> None:
+    _, services = ready_services
+    report = _shutdown_report(ShutdownOverallStatus.PARTIAL_FAILURE)
+
+    health = await collect_health(_lifecycle_with_report(LifecycleState.STOPPED, report), services)
+
+    checks = {check.name: check for check in health.checks}
+    assert checks["shutdown"].status is HealthStatus.DEGRADED
+    assert checks["shutdown"].detail == "shutdown_degraded"
+
+
+async def test_normal_shutdown_report_has_no_degraded_marker(ready_services) -> None:
+    _, services = ready_services
+    report = _shutdown_report(ShutdownOverallStatus.SUCCESS)
+
+    health = await collect_health(_lifecycle_with_report(LifecycleState.STOPPED, report), services)
+
+    checks = {check.name: check for check in health.checks}
+    assert checks["shutdown"].status is HealthStatus.HEALTHY
+    assert checks["shutdown"].detail == "clean"
+
+
+async def test_no_shutdown_check_before_first_shutdown(ready_services) -> None:
+    _, services = ready_services
+
+    health = await collect_health(_lifecycle_with_report(LifecycleState.RUNNING, None), services)
+
+    assert "shutdown" not in {check.name for check in health.checks}

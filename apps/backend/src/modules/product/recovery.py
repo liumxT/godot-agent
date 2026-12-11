@@ -9,10 +9,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import uuid
+import zipfile
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
@@ -64,6 +68,32 @@ def _operation_dict(record: RecoveryOperationModel) -> dict[str, Any]:
         "created_at": record.created_at.isoformat(),
         "completed_at": record.completed_at.isoformat() if record.completed_at else None,
     }
+
+
+def _parse_expected_hash(integrity_hash: str) -> tuple[str, str]:
+    """解析恢复点记录的哈希，返回 (算法, 期望十六进制)。"""
+    if integrity_hash.startswith("sha256:"):
+        return "sha256", integrity_hash.split(":", 1)[1].strip().lower()
+    return "sha256", integrity_hash.strip().lower()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_extractall(zip_path: Path, dest: Path) -> None:
+    """解压到 dest，拒绝绝对路径与 ``..`` 逃逸（防 zip-slip）。"""
+    dest = dest.resolve()
+    with zipfile.ZipFile(zip_path) as archive:
+        for member in archive.namelist():
+            target = (dest / member).resolve()
+            if not target.is_relative_to(dest):
+                raise ValidationFailed("恢复包包含路径逃逸", details={"member": member})
+        archive.extractall(dest)
 
 
 class RecoveryService:
@@ -281,10 +311,16 @@ class RecoveryService:
             await session.flush()
 
         try:
+            # 在任何恢复动作之前校验恢复点完整性：哈希不符或文件缺失都不得恢复。
+            integrity = self._verify_point_integrity(point)
+            if not integrity["ok"]:
+                raise ValidationFailed(integrity["detail"])
+            targets = await self._resolve_install_targets()
             if point is not None and point.kind in {"DATABASE", "FULL"}:
                 if self._backup is None:
                     raise ValidationFailed("恢复数据库需要配置备份服务")
                 await self._backup.restore(point.path)
+            await self._restore_files(point, targets)
         except Exception as exc:  # noqa: BLE001 - 恢复失败必须记录并保留用户数据
             async with self._database.session() as session, transaction(session):
                 operation = await RecoveryOperationRepository(session).get(operation_id)
@@ -302,7 +338,7 @@ class RecoveryService:
             operation.updated_at = _now()
             await session.flush()
 
-        verification = await self._verify_after_recovery()
+        verification = await self._verify_after_recovery(point)
         async with self._database.session() as session, transaction(session):
             operation = await RecoveryOperationRepository(session).get(operation_id)
             operation.status = RECOVERY_COMPLETED if verification["ok"] else RECOVERY_FAILED
@@ -319,12 +355,89 @@ class RecoveryService:
             result["inspection_summary"] = inspection
             return result
 
-    async def _verify_after_recovery(self) -> dict[str, Any]:
+    def _verify_point_integrity(self, point: RecoveryPointModel | None) -> dict[str, Any]:
+        if point is None:
+            return {"ok": True, "detail": "no recovery point"}
+        source = Path(point.path)
+        if not source.is_file():
+            return {"ok": False, "detail": f"恢复点文件不存在: {point.path}"}
+        algo, expected = _parse_expected_hash(point.integrity_hash)
+        if algo != "sha256":
+            return {"ok": False, "detail": f"不支持的哈希算法: {algo}"}
+        actual = _sha256_file(source)
+        if actual != expected:
+            return {
+                "ok": False,
+                "detail": f"integrity_hash 不匹配: expected={expected} actual={actual}",
+            }
+        return {"ok": True, "detail": f"sha256={actual}"}
+
+    async def _resolve_install_targets(self) -> dict[str, str] | None:
+        async with self._database.session() as session:
+            installation = await InstallationRepository(session).get_latest()
+        if installation is None:
+            return None
+        install_dir = Path(installation.install_dir)
+        return {
+            "install_dir": str(install_dir),
+            "config_dir": installation.config_dir,
+            "plugin_dir": str(install_dir / "addons" / "godot_ai_agent"),
+        }
+
+    async def _restore_files(
+        self, point: RecoveryPointModel | None, targets: dict[str, str] | None
+    ) -> None:
+        if point is None:
+            return
+        if point.kind in {"PLUGIN", "FULL"}:
+            if targets is None:
+                raise ValidationFailed("没有可用的安装目录，无法恢复插件文件")
+            await asyncio.to_thread(self._restore_plugin_sync, point, targets["plugin_dir"])
+        if point.kind in {"CONFIGURATION", "FULL"}:
+            if targets is None:
+                raise ValidationFailed("没有可用的安装目录，无法恢复配置文件")
+            await asyncio.to_thread(self._restore_config_sync, point, targets["config_dir"])
+
+    @staticmethod
+    def _restore_plugin_sync(point: RecoveryPointModel, plugin_dir: str) -> None:
+        dest = Path(plugin_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        _safe_extractall(Path(point.path), dest)
+        marker = dest / "plugin.cfg"
+        if not marker.is_file():
+            raise ValidationFailed("插件恢复后 plugin.cfg 不存在", details={"path": str(marker)})
+
+    @staticmethod
+    def _restore_config_sync(point: RecoveryPointModel, config_dir: str) -> None:
+        dest = Path(config_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        _safe_extractall(Path(point.path), dest)
+        if not any(dest.iterdir()):
+            raise ValidationFailed("配置恢复后目录为空", details={"path": str(dest)})
+
+    async def _verify_after_recovery(
+        self, point: RecoveryPointModel | None = None
+    ) -> dict[str, Any]:
+        details: list[str] = []
         try:
             async with self._database.session() as session:
                 count = await session.scalar(
                     select(func.count()).select_from(ProductInstallationModel)
                 )
-            return {"ok": True, "detail": f"installations={int(count or 0)}"}
+            details.append(f"installations={int(count or 0)}")
         except Exception as exc:  # noqa: BLE001 - 验证失败返回 FAILED 而非抛出
             return {"ok": False, "detail": str(exc)}
+        if point is not None:
+            targets = await self._resolve_install_targets()
+            if targets is not None:
+                if point.kind in {"PLUGIN", "FULL"}:
+                    marker = Path(targets["plugin_dir"]) / "plugin.cfg"
+                    if not marker.is_file():
+                        return {"ok": False, "detail": f"插件文件未恢复: {marker}"}
+                    details.append(f"plugin={marker}")
+                if point.kind in {"CONFIGURATION", "FULL"}:
+                    cdir = Path(targets["config_dir"])
+                    if not cdir.is_dir() or not any(cdir.iterdir()):
+                        return {"ok": False, "detail": f"配置目录未恢复: {cdir}"}
+                    details.append("configuration=present")
+        return {"ok": True, "detail": "; ".join(details)}

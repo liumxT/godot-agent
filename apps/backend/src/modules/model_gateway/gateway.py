@@ -293,7 +293,11 @@ class ModelGatewayService:
             }
             if status == REQUEST_UNKNOWN:
                 raise ModelRequestUnknown("模型调用结果未知，不能直接重试", details=details)
-            raise ModelCallFailed("模型调用失败", details=details)
+            raise ModelCallFailed(
+                _failure_message(failure.info.category),
+                details=details,
+                code=f"MODEL_{failure.info.category.value}",
+            )
 
         return await self._persist_success(
             prepared,
@@ -1116,6 +1120,22 @@ def _timeout_failure() -> ProviderCallFailure:
         ),
         sent=True,
     )
+
+
+def _failure_message(category: ProviderErrorCategory) -> str:
+    """把 Provider 分类转成用户能直接行动的中文提示。"""
+
+    if category is ProviderErrorCategory.AUTH_ERROR:
+        return "模型 Key 无效或已失效，请重新保存正确的 API Key"
+    if category is ProviderErrorCategory.QUOTA_EXCEEDED:
+        return "模型账户余额不足，请充值后重试"
+    if category is ProviderErrorCategory.RATE_LIMIT:
+        return "模型调用过于频繁，请稍后重试"
+    if category is ProviderErrorCategory.PROVIDER_UNAVAILABLE:
+        return "模型服务暂时不可用，请稍后重试"
+    if category is ProviderErrorCategory.NETWORK_ERROR:
+        return "无法连接模型服务，请检查网络或代理设置"
+    return "模型调用失败"
 
 
 def _latency_ms(started: datetime, finished: datetime) -> int:

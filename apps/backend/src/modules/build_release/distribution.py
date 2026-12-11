@@ -93,11 +93,23 @@ class LocalDistributionAdapter:
             )
         target_dir = Path(target_reference)
         destination = target_dir / source_path.name
+        # 交付目录约束：目标必须落在用户指定目录内，禁止借文件名逃逸。
+        if not destination.resolve().is_relative_to(target_dir.resolve()):
+            return DistributionResult(
+                status=DIST_FAILED, detail=f"非法交付目标: {destination.name}"
+            )
+        source_digest = file_digest(source_path)
         try:
             shutil.copy2(source_path, destination)
         except OSError as exc:
             return DistributionResult(status=DIST_UNKNOWN, detail=f"复制失败: {exc}")
         digest = file_digest(destination)
+        if digest != source_digest:
+            return DistributionResult(
+                status=DIST_FAILED,
+                digest=digest,
+                detail="复制后哈希与源制品不一致",
+            )
         return DistributionResult(
             status=DIST_SUCCEEDED,
             reference=str(destination.resolve()),

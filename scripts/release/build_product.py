@@ -59,7 +59,7 @@ REQUIRED_PATHS = (
     "packages/contracts/errors/error-codes.json",
     "docs/README.md",
     "docs/05-product/user-guide.md",
-    "docs/04-operations/runbooks.md",
+    "docs/07-operations/runbooks.md",
 )
 
 SUBDIRS = (
@@ -75,14 +75,17 @@ SUBDIRS = (
 )
 
 # 组装（assemble）源：已构建产物/文档/证据，源存在才复制，缺失则记入 skipped。
-BACKEND_EXE_SRC = ROOT / "artifacts" / "dist-e12" / "godot-ai-backend.exe"
+# 后端产物支持两种 PyInstaller 布局：onefile（扁平 exe）或 onedir（子目录 + _internal）。
+# 发布 spec 强制 onefile，但这里同时识别 onedir，避免打包方式调整后组装静默丢产物。
+BACKEND_EXE_ONEFILE = ROOT / "artifacts" / "dist-e12" / "godot-ai-backend.exe"
+BACKEND_ONEDIR = ROOT / "artifacts" / "dist-e12" / "godot-ai-backend"
 BACKEND_LAUNCHER_SRC = ROOT / "scripts" / "release" / "packaging" / "Start-Backend.cmd"
 PLUGIN_SRC = ROOT / "apps" / "godot-plugin" / "addons" / "godot_ai_agent"
 ASSEMBLE_DOCS = (
     "docs/05-product/user-guide.md",
     "docs/05-product/usage-manual.md",
     "docs/05-product/developer-guide.md",
-    "docs/04-operations/runbooks.md",
+    "docs/07-operations/runbooks.md",
     "docs/05-product/release-notes/v1.0.0.md",
 )
 VERIFICATION_SRC = {
@@ -94,8 +97,9 @@ VERIFICATION_SRC = {
 def assemble(output: Path) -> dict[str, object]:
     """把已构建的产物、插件、文档与 GA 证据复制进 release 目录。
 
-    源缺失时跳过并记录，不强制失败（exe 可能尚未打包）。本步骤只做组装，
-    不替代 PyInstaller 打包、插件导出或安装器编译。
+    单个源缺失时跳过并记录到 `skipped`，便于单独调用排查；但 `build()` 会在
+    组装后强制要求 `backend/godot-ai-backend.exe` 存在，缺后端产物即失败、不返回 BUILT。
+    本步骤只做组装，不替代 PyInstaller 打包、插件导出或安装器编译。
     """
 
     copied: list[str] = []
@@ -109,9 +113,23 @@ def assemble(output: Path) -> dict[str, object]:
         else:
             skipped.append(str(src.relative_to(ROOT)))
 
-    # 后端可执行文件与启动脚本
-    _copy_file(BACKEND_EXE_SRC, output / "backend" / "godot-ai-backend.exe")
-    _copy_file(BACKEND_LAUNCHER_SRC, output / "backend" / "Start-Backend.cmd")
+    # 后端可执行文件与启动脚本（onefile 优先，其次 onedir 整目录含 _internal）
+    backend_dest = output / "backend"
+    if BACKEND_EXE_ONEFILE.exists():
+        _copy_file(BACKEND_EXE_ONEFILE, backend_dest / "godot-ai-backend.exe")
+    elif (BACKEND_ONEDIR / "godot-ai-backend.exe").exists():
+        if backend_dest.exists():
+            shutil.rmtree(backend_dest)
+        shutil.copytree(BACKEND_ONEDIR, backend_dest)
+        copied.append("backend/godot-ai-backend.exe")
+        if (backend_dest / "_internal").is_dir():
+            copied.append("backend/_internal")
+    else:
+        skipped.append(
+            "artifacts/dist-e12/godot-ai-backend.exe（onefile）"
+            " 或 artifacts/dist-e12/godot-ai-backend/（onedir）"
+        )
+    _copy_file(BACKEND_LAUNCHER_SRC, backend_dest / "Start-Backend.cmd")
 
     # Godot 插件（整目录）
     if PLUGIN_SRC.exists():
@@ -234,7 +252,15 @@ def build(output: Path) -> dict[str, object]:
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
         encoding="utf-8",
     )
-    manifest["assemble"] = assemble(output)
+    assembled = assemble(output)
+    backend_exe = output / "backend" / "godot-ai-backend.exe"
+    if not backend_exe.exists():
+        # 缺少后端产物时绝不能返回 BUILT：那会把“未打包含空壳”的目录当成交付物。
+        raise SystemExit(
+            "组装失败: 缺少后端可执行文件 backend/godot-ai-backend.exe；"
+            "请先运行 PyInstaller 打包到 artifacts/dist-e12（onefile 或 onedir）。"
+        )
+    manifest["assemble"] = assembled
     return manifest
 
 

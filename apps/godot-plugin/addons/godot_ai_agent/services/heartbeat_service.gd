@@ -174,7 +174,9 @@ func _send_heartbeat() -> void:
 	if request_id.is_empty():
 		_register_miss("心跳发送失败")
 		return
-	_pending_since_ms = _elapsed_ms
+	# 已有未响应心跳时保留最早等待起点，重发不得延后超时判定。
+	if _pending_since_ms < 0:
+		_pending_since_ms = _elapsed_ms
 	_next_due_ms = _elapsed_ms + _interval_ms
 
 

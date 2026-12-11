@@ -43,7 +43,7 @@ class Lifecycle:
         return self.manager.state
 
     @asynccontextmanager
-    async def lifespan(self, _: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
         log_event(
             self._logger,
             logging.INFO,
@@ -55,5 +55,13 @@ class Lifecycle:
         try:
             yield
         finally:
-            await self.manager.shutdown()
-            log_event(self._logger, logging.INFO, "application_stop", component="bootstrap")
+            report = await self.manager.shutdown()
+            app.state.shutdown_report = report
+            log_event(
+                self._logger,
+                logging.INFO,
+                "application_stop",
+                component="bootstrap",
+                shutdown_status=report.overall_status.value,
+                shutdown_incomplete=report.incomplete,
+            )

@@ -3,7 +3,7 @@
 - **状态：** Accepted
 - **决策日期：** 2026-11-17
 - **决策人：** 项目负责人
-- **相关文档：** [ADR-002](ADR-002-backend-framework.md)、[E0-T09](../../完整开发计划细分/E0.md)、[E0 测试报告](../00-project/e0-test-report.md)、[CI 规范](../03-development/ci.md)
+- **相关文档：** [ADR-002](ADR-002-backend-framework.md)、[E0-T09](../00-project/plans/E0.md)、[E0 测试报告](../00-project/e0-test-report.md)、[CI 规范](../03-development/ci.md)
 
 ## 1. 背景与问题
 

@@ -414,20 +414,33 @@ class ReleaseManagerService:
         if candidate.package_id:
             package = await self._packages.get_package(candidate.package_id)
             reference = package.storage_reference or reference
-        path = Path(reference)
-        if not path.is_absolute():
-            if self._projects is None:
+        raw = Path(reference)
+        root: Path | None = None
+        if self._projects is not None:
+            view = await self._projects.get(project_id)
+            raw_root = getattr(view, "project_root", "")
+            if raw_root:
+                root = Path(raw_root)
+        if not raw.is_absolute():
+            if root is None:
                 raise DistributionInvalid(
                     "无法解析交付源路径", details={"storage_reference": reference}
                 )
-            view = await self._projects.get(project_id)
-            root = getattr(view, "project_root", "")
-            if not root:
-                raise DistributionInvalid("项目路径缺失", details={"project_id": project_id})
-            path = Path(root) / reference
-        if not path.exists():
-            raise DistributionInvalid("交付源文件不存在", details={"path": str(path)})
-        return path
+            if ".." in raw.parts:
+                raise DistributionInvalid(
+                    "交付源路径包含上级目录逃逸", details={"storage_reference": reference}
+                )
+            resolved = (root / raw).resolve()
+        else:
+            resolved = raw.resolve()
+        # 交付源必须落在允许的源目录（项目根）之内，拒绝对任意绝对路径的取用。
+        if root is not None and not resolved.is_relative_to(root.resolve()):
+            raise DistributionInvalid(
+                "交付源文件超出允许目录", details={"storage_reference": str(resolved)}
+            )
+        if not resolved.exists():
+            raise DistributionInvalid("交付源文件不存在", details={"path": str(resolved)})
+        return resolved
 
     async def _create_operation(
         self,

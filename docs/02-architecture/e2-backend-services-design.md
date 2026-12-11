@@ -2,7 +2,7 @@
 
 - **状态：** ✅ 已评审通过（2026-11-18），M6 / M7 / M8 / M9 / M10 已实施
 - **日期：** 2026-11-18
-- **依据：** [E2.md](../../完整开发计划细分/E2.md)、[ADR-005 本地通信](../06-decisions/ADR-005-local-communication.md)、[E1 设计](e1-backend-core-design.md)
+- **依据：** [E2.md](../00-project/plans/E2.md)、[ADR-005 本地通信](../06-decisions/ADR-005-local-communication.md)、[E1 设计](e1-backend-core-design.md)
 - **前置：** E1 已通过验收（[验收报告](../00-project/e1-acceptance-report.md)）
 
 ## 1. 目标与边界

@@ -1,7 +1,11 @@
-"""模型响应到结构化 Agent Action 的严格解析（E6-T07 Step 6）。
+"""模型响应到结构化 Agent Action 的解析（E6-T07 Step 6）。
 
-只接受结构化 JSON（或单个 Tool Call），不接受把任意模型文本直接当成可执行命令。
-解析失败一律抛出 ``AgentActionInvalid``，由执行循环按失败处理。
+容错策略（宽松提取 + 严格校验）：
+
+- 允许 Markdown 代码块、JSON 前后的解释文字，只要其中存在一个完整的 JSON 对象；
+- 提取出 JSON 对象后仍按严格 Schema 校验，不接受把任意模型文本当成可执行命令；
+- 解析失败统一抛出 ``AgentActionInvalid``，并把截断后的原文摘要放进 details，
+  由执行循环决定是否回灌纠错提示并重试。
 """
 
 from __future__ import annotations
@@ -34,8 +38,115 @@ class AgentAction:
     payload: Mapping[str, Any] = field(default_factory=dict)
 
 
+_PREVIEW_CHARS = 2000
+
+
 def _invalid(message: str, **details: Any) -> AgentActionInvalid:
     return AgentActionInvalid(message, details=details)
+
+
+def _strip_fence(text: str) -> str:
+    """去掉包裹 JSON 的 Markdown 代码块围栏，保留其余内容。"""
+
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    lines = stripped.splitlines()
+    if len(lines) < 2:
+        return stripped
+    body = lines[1:]
+    if body and body[-1].strip().startswith("```"):
+        body = body[:-1]
+    return "\n".join(body).strip()
+
+
+def _first_object(text: str) -> str | None:
+    """扫描第一个括号配平的 JSON 对象，跳过字符串内的花括号与转义。"""
+
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : index + 1]
+        start = text.find("{", start + 1)
+    return None
+
+
+def _escape_string_controls(text: str) -> str:
+    """把 JSON 字符串内部的裸控制字符转义。
+
+    模型写多行 GDScript 时经常把真实换行/制表符直接塞进字符串，严格 JSON
+    会判定为 ``Invalid control character``。这里只处理字符串内部的控制字符，
+    字符串外的换行等合法空白保持不变。
+    """
+
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    changed = False
+    for char in text:
+        if not in_string:
+            if char == '"':
+                in_string = True
+            out.append(char)
+            continue
+        if escaped:
+            escaped = False
+            out.append(char)
+            continue
+        if char == "\\":
+            escaped = True
+            out.append(char)
+            continue
+        if char == '"':
+            in_string = False
+            out.append(char)
+            continue
+        code = ord(char)
+        if code < 0x20:
+            changed = True
+            if char == "\n":
+                out.append("\\n")
+            elif char == "\r":
+                out.append("\\r")
+            elif char == "\t":
+                out.append("\\t")
+            else:
+                out.append(f"\\u{code:04x}")
+            continue
+        out.append(char)
+    return "".join(out) if changed else text
+
+
+def _loads(text: str) -> tuple[Any, json.JSONDecodeError | None]:
+    try:
+        return json.loads(text), None
+    except json.JSONDecodeError as exc:
+        repaired = _escape_string_controls(text)
+        if repaired is not text:
+            try:
+                return json.loads(repaired), None
+            except json.JSONDecodeError:
+                pass
+        return None, exc
 
 
 def _text(payload: Mapping[str, Any], key: str, action: str) -> str:
@@ -55,7 +166,13 @@ def _normalize_steps(payload: Mapping[str, Any], action: str) -> list[dict[str, 
             raise _invalid("Step 必须是对象", action=action, index=index)
         step_type = str(item.get("type", "")).strip().upper()
         if step_type not in STEP_TYPES:
-            raise _invalid("未知的 Step 类型", action=action, index=index, step_type=step_type)
+            raise _invalid(
+                "未知的 Step 类型",
+                action=action,
+                index=index,
+                step_type=step_type,
+                allowed_types=sorted(STEP_TYPES),
+            )
         description = str(item.get("description", "")).strip()
         if not description:
             raise _invalid("Step 描述不能为空", action=action, index=index)
@@ -113,8 +230,15 @@ class AgentResponseParser:
             if approval_id is not None and not isinstance(approval_id, str):
                 raise _invalid("approval_id 必须是字符串", action=action)
             normalized["approval_id"] = approval_id
-        elif action in {ACTION_CREATE_PLAN, ACTION_UPDATE_PLAN}:
+        elif action == ACTION_CREATE_PLAN:
             normalized["objective"] = _text(payload, "objective", action)
+            normalized["steps"] = _normalize_steps(payload, action)
+        elif action == ACTION_UPDATE_PLAN:
+            # 更新计划允许省略 objective：执行循环会沿用当前活动计划的目标。
+            objective = payload.get("objective")
+            normalized["objective"] = (
+                objective.strip() if isinstance(objective, str) and objective.strip() else None
+            )
             normalized["steps"] = _normalize_steps(payload, action)
         elif action == ACTION_FAIL_EXECUTION:
             normalized["reason"] = _text(payload, "reason", action)
@@ -135,23 +259,31 @@ class AgentResponseParser:
     def _payload(response: ModelResponse) -> Mapping[str, Any]:
         content = (response.content or "").strip()
         if content:
-            text = content
-            if text.startswith("```"):
-                text = text.split("\n", 1)[-1]
-                if text.rstrip().endswith("```"):
-                    text = text.rstrip()[:-3]
-            try:
-                data = json.loads(text)
-            except json.JSONDecodeError as exc:
+            text = _strip_fence(content)
+            data, error = _loads(text)
+            if data is None:
+                candidate = _first_object(text)
+                if candidate is not None:
+                    data, error = _loads(candidate)
+            if data is None:
                 raise _invalid(
-                    "模型响应不是合法 JSON", reason=str(exc), status=response.status
-                ) from exc
+                    "模型响应不是合法 JSON",
+                    reason=str(error) if error is not None else "未找到 JSON 对象",
+                    status=response.status,
+                    content_chars=len(content),
+                    content_preview=content[:_PREVIEW_CHARS],
+                )
             if not isinstance(data, Mapping):
-                raise _invalid("模型响应必须是 JSON 对象")
+                raise _invalid(
+                    "模型响应必须是 JSON 对象",
+                    status=response.status,
+                    content_preview=content[:_PREVIEW_CHARS],
+                )
             return data
         if response.tool_calls:
-            if len(response.tool_calls) != 1:
-                raise _invalid("一次只允许一个 Tool Call", tool_calls=len(response.tool_calls))
+            # Provider 可能在一轮内返回多个并行 Tool Call（例如同时读取两个文件）。
+            # 执行循环每轮只推进一个动作：取第一个执行、其余忽略，后续轮次模型可再次请求，
+            # 不能把这种合法响应当成解析失败而终止整轮。
             call = response.tool_calls[0]
             return {
                 "action": ACTION_EXECUTE_TOOL,

@@ -192,30 +192,39 @@ class LicenseService:
 
             status = LICENSE_ACTIVE
             message = ""
-            issued_at = _ensure_aware(license.issued_at)
-            if check_time < issued_at - CLOCK_SKEW_TOLERANCE:
-                status = LICENSE_CLOCK_ANOMALY
-                message = "系统时间早于授权签发时间，可能存在时钟异常"
-            elif license.expires_at is not None:
-                expires_at = _ensure_aware(license.expires_at)
-                if check_time > expires_at:
-                    grace_end = expires_at + timedelta(days=license.offline_grace_days)
-                    if license.offline_grace_days and check_time <= grace_end:
-                        status = LICENSE_GRACE
-                        message = "授权已过期，处于离线宽限期"
-                    else:
-                        status = LICENSE_EXPIRED
-                        message = "授权已过期"
+            if license.status == LICENSE_REVOKED:
+                status = LICENSE_REVOKED
+                message = "授权已被撤销"
+            else:
+                issued_at = _ensure_aware(license.issued_at)
+                if check_time < issued_at - CLOCK_SKEW_TOLERANCE:
+                    status = LICENSE_CLOCK_ANOMALY
+                    message = "系统时间早于授权签发时间，可能存在时钟异常"
+                elif license.expires_at is not None:
+                    expires_at = _ensure_aware(license.expires_at)
+                    if check_time > expires_at:
+                        grace_end = expires_at + timedelta(days=license.offline_grace_days)
+                        if license.offline_grace_days and check_time <= grace_end:
+                            status = LICENSE_GRACE
+                            message = "授权已过期，处于离线宽限期"
+                        else:
+                            status = LICENSE_EXPIRED
+                            message = "授权已过期"
             if status != license.status:
                 license.status = status
                 license.updated_at = _now()
 
-            entitlements = await EntitlementRepository(session).list_by_license(license.license_id)
-            features = sorted(
-                item.feature_key
-                for item in entitlements
-                if item.status == ENTITLEMENT_ACTIVE and item.revoked_at is None
-            )
+            if status == LICENSE_REVOKED:
+                features: list[str] = []
+            else:
+                entitlements = await EntitlementRepository(session).list_by_license(
+                    license.license_id
+                )
+                features = sorted(
+                    item.feature_key
+                    for item in entitlements
+                    if item.status == ENTITLEMENT_ACTIVE and item.revoked_at is None
+                )
             valid = status in {LICENSE_ACTIVE, LICENSE_GRACE}
             return {
                 "status": status,
@@ -238,11 +247,15 @@ class LicenseService:
             return {"license_id": license_id, "status": license.status}
 
     async def has_feature(self, feature_key: str) -> bool:
-        """功能开关只能显式开启；未知功能默认拒绝。"""
+        """功能开关只能显式开启；授权失效或未知功能一律拒绝。"""
 
+        evaluation = await self.evaluate()
+        if not evaluation["valid"]:
+            return False
+        if feature_key in evaluation["features"]:
+            return True
         async with self._database.session() as session:
             flag = await FeatureFlagRepository(session).get(feature_key)
             if flag is not None and flag.enabled:
                 return True
-        evaluation = await self.evaluate()
-        return feature_key in evaluation["features"]
+        return False

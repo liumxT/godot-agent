@@ -408,6 +408,8 @@ def _error_info(
 def _category_for_status(status_code: int) -> ProviderErrorCategory:
     if status_code in (401, 403):
         return ProviderErrorCategory.AUTH_ERROR
+    if status_code == 402:
+        return ProviderErrorCategory.QUOTA_EXCEEDED
     if status_code == 429:
         return ProviderErrorCategory.RATE_LIMIT
     if status_code >= 500:

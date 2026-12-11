@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.diagnostics import _shutdown_summary
 from bootstrap.application import create_app
 from config.settings import load_settings
 from core.diagnostics import clear_recent_errors, record_recent_error
+from core.lifecycle.report import (
+    ShutdownOverallStatus,
+    ShutdownReport,
+    ShutdownStepResult,
+    ShutdownStepStatus,
+)
 from infrastructure.database.service import DatabaseService
 
 
@@ -38,10 +46,38 @@ def test_summary_includes_runtime_and_migration(client) -> None:
 
     assert body["application"]["state"] == "RUNNING"
     assert body["application"]["uptime_seconds"] is not None
-    assert body["database"] == {"status": "ready", "revision": "000033"}
+    assert body["database"] == {"status": "ready", "revision": "000035"}
     assert body["migration"]["at_head"] is True
     assert body["logging"]["log_file"].endswith("backend.log")
     assert body["backup"]["available"] is True
+    assert body["shutdown"] == {"degraded": False, "report": None}
+
+
+def test_shutdown_summary_marks_degraded_report() -> None:
+    now = datetime.now(UTC)
+    report = ShutdownReport(
+        overall_status=ShutdownOverallStatus.PARTIAL_FAILURE,
+        started_at=now,
+        finished_at=now,
+        duration_ms=3,
+        steps=(
+            ShutdownStepResult(
+                name="database",
+                status=ShutdownStepStatus.FAILED,
+                duration_ms=3,
+                error_code="DB_DISPOSE_BLOCKED_BY_ACTIVE_TASKS",
+                error_type="AppError",
+                message="数据库关闭被阻断",
+            ),
+        ),
+    )
+
+    summary = _shutdown_summary(report)
+
+    assert summary["degraded"] is True
+    payload = summary["report"]
+    assert payload["failed_steps"] == ["database"]
+    assert payload["steps"][0]["error_code"] == "DB_DISPOSE_BLOCKED_BY_ACTIVE_TASKS"
 
 
 def test_summary_reports_outbox_backlog(client, tmp_path: Path) -> None:

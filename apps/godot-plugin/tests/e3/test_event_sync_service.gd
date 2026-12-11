@@ -188,3 +188,39 @@ func test_seen_window_is_bounded() -> void:
 
 	assert_eq(service.seen_count(), 256)
 	service.stop("test")
+
+
+## T10-UT-005：本地序列落后时持续分页补齐，直到追平 latest_sequence。
+func test_since_paginates_until_latest() -> void:
+	var service = _make_service()
+	var session := FakeSession.new()
+	var catch_ups: Array = []
+	service.catch_up_completed.connect(func(last_sequence): catch_ups.append(last_sequence))
+	service.attach_session(session)
+
+	var first_page: Array = []
+	for index in 500:
+		first_page.append(_backend_event("evt_page1_%04d" % index, index + 1))
+	session.respond("bridge.events.since", _response({
+		"events": first_page,
+		"latest_sequence": 750,
+		"snapshot_required": false,
+	}))
+
+	assert_eq(catch_ups.size(), 0)
+	var since_requests := _requests_of(session, "bridge.events.since")
+	assert_eq(since_requests.size(), 2)
+	assert_eq(int(since_requests[1]["payload"]["after_sequence"]), 500)
+
+	var second_page: Array = []
+	for index in range(500, 750):
+		second_page.append(_backend_event("evt_page2_%04d" % index, index + 1))
+	session.respond("bridge.events.since", _response({
+		"events": second_page,
+		"latest_sequence": 750,
+		"snapshot_required": false,
+	}))
+
+	assert_eq(catch_ups.size(), 1)
+	assert_eq(int(catch_ups[0]), 750)
+	service.stop("test")

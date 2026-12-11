@@ -1,0 +1,14 @@
+{
+  "approval_id": "apr_a1b2c3d4e5f6",
+  "session_id": "chs_a1b2c3d4e5f6",
+  "tool_call_id": "tcl_112233445566",
+  "tool_name": "project.write_file",
+  "risk_level": "medium",
+  "target_path": "res://scripts/player.gd",
+  "summary": "将 _physics_process 中的移动实现替换为 move_and_slide。",
+  "diff_preview": "- velocity = input * speed\n+ velocity = input * speed\n+ move_and_slide()",
+  "sensitive": false,
+  "options": ["allow_once", "allow_session", "deny"],
+  "reason_required": false,
+  "expires_at": "2026-12-01T03:06:00Z"
+}

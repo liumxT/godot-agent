@@ -2,7 +2,7 @@
 
 - **状态：** DRAFT（待评审）
 - **日期：** 2026-11-18
-- **依据：** [E3.md](../../完整开发计划细分/E3.md)、[ADR-005 本地通信](../06-decisions/ADR-005-local-communication.md)、
+- **依据：** [E3.md](../00-project/plans/E3.md)、[ADR-005 本地通信](../06-decisions/ADR-005-local-communication.md)、
   [ADR-003 Godot 版本](../06-decisions/ADR-003-godot-version.md)、[E1 设计](e1-backend-core-design.md)、
   [E2 设计](e2-backend-services-design.md)、[Shared Contracts](../../packages/contracts/README.md)
 - **前置：** E0 / E1 / E2 已通过验收（[E2 验收报告](../00-project/e2-acceptance-report.md)）

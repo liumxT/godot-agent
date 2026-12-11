@@ -44,6 +44,7 @@ from modules.agent_runtime.models import (
     STEP_SKIPPED,
     STEP_TERMINAL_STATUSES,
     STEP_TRANSITIONS,
+    STEP_TYPE_TOOL_EXECUTION,
     STEP_TYPES,
     STEP_UNKNOWN,
     STEP_WAITING_APPROVAL,
@@ -195,11 +196,99 @@ class PlanningService:
         return _plan_view(plan, steps)
 
     async def blocking_steps(self, execution_id: str) -> list[StepView]:
-        """返回会阻止 Execution 完成的 Step（未终止或失败）。"""
+        """返回会阻止 Execution 完成的 Step。
+
+        只有 TOOL_EXECUTION 类型的 Step 需要运行期动作推进；ANALYSIS / REPORT 等
+        文本型 Step 由 Agent 的最终回答满足（见 complete_plan），不能阻塞完成，
+        否则「只分析不改文件」这类计划永远无法收口。
+        """
 
         async with self._database.session() as session:
             steps = await AgentStepRepository(session).list_by_execution(execution_id)
-        return [step_view(item) for item in steps if item.status not in STEP_TERMINAL_STATUSES]
+        return [
+            step_view(item)
+            for item in steps
+            if item.status not in STEP_TERMINAL_STATUSES
+            and item.step_type == STEP_TYPE_TOOL_EXECUTION
+        ]
+
+    async def latest_active_plan_for_instance(self, instance_id: str) -> PlanView | None:
+        """跨 Execution 取该 Instance 最近的活动计划（恢复执行时补回待办上下文）。"""
+
+        async with self._database.session() as session:
+            plan = await AgentPlanRepository(session).latest_active_for_instance(instance_id)
+            if plan is None:
+                return None
+            steps = await AgentStepRepository(session).list_by_plan(plan.plan_id)
+        return _plan_view(plan, steps)
+
+    async def adopt_active_plan(self, instance_id: str, execution_id: str) -> PlanView | None:
+        """恢复执行时把上一条 Execution 的活动计划接续到新 Execution。
+
+        - 幂等：计划已归属目标 Execution 时直接返回；
+        - 目标 Execution 已有计划时不迁移，并把其它分支的活动计划收口为 SUPERSEDED，
+          避免同一个 Instance 上并存多套 ACTIVE 计划（也规避 plan_version 唯一约束冲突）。
+        """
+
+        now = self._clock()
+        async with self._database.session() as session, transaction(session):
+            plans = AgentPlanRepository(session)
+            steps_repository = AgentStepRepository(session)
+            actives = await plans.list_active_for_instance(instance_id)
+
+            current = next((item for item in actives if item.execution_id == execution_id), None)
+            if current is not None:
+                for other in actives:
+                    if other.plan_id == current.plan_id:
+                        continue
+                    await self._supersede_plan(
+                        session,
+                        instance_id=instance_id,
+                        execution_id=execution_id,
+                        previous=other,
+                        now=now,
+                        reason="ADOPTION_SKIPPED",
+                    )
+                steps = await steps_repository.list_by_plan(current.plan_id)
+                await session.flush()
+                return _plan_view(current, steps)
+
+            if await plans.list_by_execution(execution_id):
+                for other in actives:
+                    await self._supersede_plan(
+                        session,
+                        instance_id=instance_id,
+                        execution_id=execution_id,
+                        previous=other,
+                        now=now,
+                        reason="ADOPTION_SKIPPED",
+                    )
+                await session.flush()
+                return None
+
+            if not actives:
+                return None
+
+            active = actives[0]
+            previous_execution_id = active.execution_id
+            active.execution_id = execution_id
+            active.version += 1
+            await steps_repository.reassign_execution(active.plan_id, execution_id)
+            steps = await steps_repository.list_by_plan(active.plan_id)
+            await self._events.append_in_session(
+                session,
+                instance_id=instance_id,
+                execution_id=execution_id,
+                event_type=EVENT_PLAN_UPDATED,
+                payload={
+                    "plan_id": active.plan_id,
+                    "status": active.status,
+                    "adopted_from_execution_id": previous_execution_id,
+                },
+                now=now,
+            )
+            await session.flush()
+            return _plan_view(active, steps)
 
     # ---- 创建与推进 ----
 
@@ -233,20 +322,15 @@ class PlanningService:
                     )
             else:
                 previous = await plans.get_active_for_execution(execution_id)
+            steps_repository = AgentStepRepository(session)
             if previous is not None and previous.status == PLAN_ACTIVE:
-                previous.status = PLAN_SUPERSEDED
-                previous.version += 1
-                await self._events.append_in_session(
+                await self._supersede_plan(
                     session,
                     instance_id=instance_id,
                     execution_id=execution_id,
-                    event_type=EVENT_PLAN_UPDATED,
-                    payload={
-                        "plan_id": previous.plan_id,
-                        "status": PLAN_SUPERSEDED,
-                        "reason": "REPLANNED",
-                    },
+                    previous=previous,
                     now=now,
+                    reason="REPLANNED",
                 )
 
             plan = AgentPlanModel(
@@ -274,7 +358,6 @@ class PlanningService:
                 },
                 now=now,
             )
-            steps_repository = AgentStepRepository(session)
             created: list[AgentStepModel] = []
             for item in normalized:
                 step = AgentStepModel(
@@ -388,6 +471,24 @@ class PlanningService:
             if plan is None:
                 raise NotFoundError("Agent Plan 不存在", details={"plan_id": plan_id})
             steps = await AgentStepRepository(session).list_by_plan(plan_id)
+            # 文本型 Step（分析 / 汇报 / 结论等）由 Agent 的最终回答满足：
+            # 它们没有对应的工具回调，若不在此收口会永远停在 PENDING 导致无法完成。
+            for item in steps:
+                if item.status in STEP_TERMINAL_STATUSES:
+                    continue
+                if item.step_type == STEP_TYPE_TOOL_EXECUTION:
+                    continue
+                item.status = STEP_COMPLETED
+                item.completed_at = now
+                item.version += 1
+                await self._events.append_in_session(
+                    session,
+                    instance_id=plan.agent_instance_id,
+                    execution_id=plan.execution_id,
+                    event_type=EVENT_STEP_COMPLETED,
+                    payload={"step_id": item.step_id, "reason": "AGENT_FINAL_RESPONSE"},
+                    now=now,
+                )
             blocked = [item for item in steps if item.status not in STEP_TERMINAL_STATUSES]
             if blocked:
                 raise AgentStateInvalid(
@@ -457,6 +558,48 @@ class PlanningService:
             return _plan_view(plan, steps)
 
     # ---- 内部 ----
+
+    async def _supersede_plan(
+        self,
+        session,
+        *,
+        instance_id: str,
+        execution_id: str,
+        previous: AgentPlanModel,
+        now: datetime,
+        reason: str,
+    ) -> None:
+        """把旧 Plan 置为 SUPERSEDED 并收口其未终止 Step，避免残留阻塞完成。"""
+
+        previous.status = PLAN_SUPERSEDED
+        previous.version += 1
+        skipped_steps: list[str] = []
+        unknown_steps: list[str] = []
+        for entity in await AgentStepRepository(session).list_by_plan(previous.plan_id):
+            if entity.status in STEP_TERMINAL_STATUSES:
+                continue
+            if entity.status in {STEP_RUNNING, STEP_WAITING_TOOL}:
+                entity.status = STEP_UNKNOWN
+                unknown_steps.append(entity.step_id)
+            else:
+                entity.status = STEP_SKIPPED
+                skipped_steps.append(entity.step_id)
+            entity.version += 1
+            entity.completed_at = now
+        await self._events.append_in_session(
+            session,
+            instance_id=instance_id,
+            execution_id=execution_id,
+            event_type=EVENT_PLAN_UPDATED,
+            payload={
+                "plan_id": previous.plan_id,
+                "status": PLAN_SUPERSEDED,
+                "reason": reason,
+                "skipped_steps": skipped_steps,
+                "unknown_steps": unknown_steps,
+            },
+            now=now,
+        )
 
     @staticmethod
     async def _list_plans(session, execution_id: str) -> list[AgentPlanModel]:

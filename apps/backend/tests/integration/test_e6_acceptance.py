@@ -236,21 +236,21 @@ async def test_tool_outside_whitelist_is_rejected_without_execution(tmp_path: Pa
     async with _running(tmp_path) as app:
         await _register_model(app)
         ctx = await _prepare(app, tmp_path, name="deny_agent", tools=("file.read",))
-        gateway = _FakeGateway(
-            [
-                json.dumps(
-                    {
-                        "action": "EXECUTE_TOOL",
-                        "tool": "file.write",
-                        "input": {"path": "src/player.gd", "content": "x"},
-                    }
-                )
-            ]
+        denied = json.dumps(
+            {
+                "action": "EXECUTE_TOOL",
+                "tool": "file.write",
+                "input": {"path": "src/player.gd", "content": "x"},
+            }
         )
+        # 白名单拒绝属于可恢复错误：前两次回灌提示让模型重试，
+        # 连续第三次仍调用非法工具才终止执行。
+        gateway = _FakeGateway([denied, denied, denied])
         result = await _loop(app, gateway).run(ctx["instance"].instance_id)
 
         assert result.status == "FAILED"
         assert result.reason == "AGENT_PERMISSION_DENIED"
+        assert len(gateway.requests) == 3
         instance = await _service(app, "agent_instance_service", AgentInstanceService).get(
             ctx["instance"].instance_id
         )

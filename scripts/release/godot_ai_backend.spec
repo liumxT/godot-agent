@@ -3,24 +3,21 @@
 
 构建（仓库根目录执行）：
     python -m PyInstaller --noconfirm \
-        --distpath artifacts/dist --workpath artifacts/build \
+        --distpath artifacts/dist-e12 --workpath artifacts/build-e12 \
         scripts/release/godot_ai_backend.spec
 
-单文件对照构建：
-    $env:GODOT_AI_PACK_ONEFILE='1'
-    python -m PyInstaller ...（同上）
-
+统一发布布局：始终产出 onefile 可执行文件
+`artifacts/dist-e12/godot-ai-backend.exe`，与 `build_product.py`、`installer-windows.iss`
+期望的扁平路径一致（不使用 onedir 子目录 + `_internal`，避免组装/安装器路径不一致）。
 打包后运行时资源位于解包目录，代码通过 sys._MEIPASS 定位
 （见 shared/contracts.py 与 infrastructure/database/manager.py）。
 """
 
-import os
 from pathlib import Path
 
 SPEC_DIR = Path(SPECPATH).resolve()
 ROOT = SPEC_DIR.parents[1]
 BACKEND = ROOT / "apps" / "backend"
-ONEFILE = os.environ.get("GODOT_AI_PACK_ONEFILE") == "1"
 
 hiddenimports = [
     # Alembic 通过方言与脚本动态加载，静态分析发现不了
@@ -56,38 +53,17 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-if ONEFILE:
-    exe = EXE(
-        pyz,
-        a.scripts,
-        a.binaries,
-        a.datas,
-        [],
-        name="godot-ai-backend",
-        debug=False,
-        bootloader_ignore_signals=False,
-        strip=False,
-        upx=False,
-        console=True,
-    )
-else:
-    exe = EXE(
-        pyz,
-        a.scripts,
-        [],
-        exclude_binaries=True,
-        name="godot-ai-backend",
-        debug=False,
-        bootloader_ignore_signals=False,
-        strip=False,
-        upx=False,
-        console=True,
-    )
-    coll = COLLECT(
-        exe,
-        a.binaries,
-        a.datas,
-        strip=False,
-        upx=False,
-        name="godot-ai-backend",
-    )
+# onefile：单文件可执行文件，无 COLLECT / _internal。
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="godot-ai-backend",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+)

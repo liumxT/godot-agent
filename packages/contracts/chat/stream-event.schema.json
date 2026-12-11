@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.godot-ai.local/chat/stream-event.schema.json",
+  "title": "Chat Stream Event",
+  "description": "对话 SSE 流事件。sequence 单调递增，断线重连按 sequence 续传；payload 结构由 type 决定。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "event_id",
+    "session_id",
+    "sequence",
+    "type",
+    "timestamp",
+    "payload"
+  ],
+  "properties": {
+    "protocol_version": {
+      "const": "1.0"
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^chs_[a-z0-9]{12}$"
+    },
+    "message_id": {
+      "type": ["string", "null"],
+      "pattern": "^msg_[a-z0-9]{12}$"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "type": {
+      "enum": [
+        "chat.started",
+        "chat.delta",
+        "chat.tool_call",
+        "chat.approval_required",
+        "chat.usage",
+        "chat.completed",
+        "chat.failed",
+        "chat.cancelled"
+      ]
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "payload": {
+      "type": "object"
+    }
+  }
+}

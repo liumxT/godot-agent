@@ -29,7 +29,38 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -e "apps/backend[dev]"
 
+      - name: Download Godot 4.5.1
+        run: |
+          curl -fsSL -o godot.zip \
+            https://github.com/godotengine/godot/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip
+          unzip -q godot.zip
+          mv Godot_v4.5.1-stable_linux.x86_64 godot
+          chmod +x godot
+
+      - name: Chat contracts (P6 gate)
+        working-directory: apps/backend
+        run: ../../.venv/bin/python -m pytest tests/contract -q -k chat
+
+      - name: Tool sandbox policy (P6 gate)
+        working-directory: apps/backend
+        run: ../../.venv/bin/python -m pytest tests/unit/tool -q
+
+      - name: Security regression suite (B-07)
+        working-directory: apps/backend
+        run: ../../.venv/bin/python -m pytest tests/security -q
+
+      - name: Chat & agent closed loop (P6 gate)
+        working-directory: apps/backend
+        run: |
+          ../../.venv/bin/python -m pytest \
+            tests/integration/test_chat_api.py \
+            tests/integration/test_p5_chat_agent_flow.py -q
+
       - name: Run E0 checks
+        # 注入 Godot 二进制并禁止 SKIP：Godot 阶段必须真实执行并给出 PASS。
+        env:
+          GODOT_BIN: ${{ github.workspace }}/godot
+          CHECK_ALL_REQUIRE_GODOT: "1"
         run: .venv/bin/python scripts/testing/check_all.py
 
       - name: Upload check report
@@ -38,11 +69,14 @@ jobs:
         with:
           name: ci-report
           path: artifacts/
-          if-no-files-found: warn
+          # 证据缺失即失败（R-06）：报告是门禁结论的唯一载体，不允许静默丢失。
+          if-no-files-found: error
 
   godot:
     name: Godot plugin checks
     runs-on: ubuntu-24.04
+    env:
+      GODOT_BIN: ${{ github.workspace }}/godot
     steps:
       - uses: actions/checkout@v4
 
@@ -57,5 +91,92 @@ jobs:
       - name: Load plugin in headless editor
         run: ./godot --headless --path apps/godot-plugin --editor --quit
 
-      - name: Run contracts probe
-        run: ./godot --headless --path apps/godot-plugin --editor --quit-after 600 -- --contract-test
+      # 探针经 godot_probe.py 执行：断言用例计数（R-07）并写入 SHA 绑定证据。
+      - name: Run contracts probe (E13-B10 gate)
+        run: python3 scripts/testing/godot_probe.py --probe contract
+
+      - name: Run plugin E3 probes (E13-B10 gate)
+        run: python3 scripts/testing/godot_probe.py --probe e3
+
+      - name: Upload Godot probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-probe-evidence
+          path: artifacts/godot-probe-*.json
+          # 证据缺失即失败（R-06）。
+          if-no-files-found: error
+
+  docs-links:
+    name: Documentation links
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Markdown relative links (E13-B11 gate)
+        run: python3 scripts/testing/check_doc_links.py
+
+      - name: Upload link report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: doc-links-report
+          path: artifacts/doc-links.json
+          # 证据缺失即失败（R-06）。
+          if-no-files-found: error
+
+  installer-smoke:
+    name: Windows installer smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.2"
+          cache: pip
+          cache-dependency-path: apps/backend/pyproject.toml
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python -m pip install --upgrade pip
+          .venv/Scripts/python -m pip install -e "apps/backend[dev]" "pyinstaller>=6.11"
+
+      - name: Build backend executable
+        shell: pwsh
+        run: |
+          .venv/Scripts/python -m PyInstaller --noconfirm `
+            --distpath artifacts/dist-e12 `
+            --workpath artifacts/build-e12 `
+            scripts/release/godot_ai_backend.spec
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "$env:ProgramFiles\Inno Setup*\ISCC.exe", `
+            "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          & $iscc.FullName scripts/release/installer-windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run installer smoke (E13-B11 gate)
+        shell: pwsh
+        run: |
+          .venv/Scripts/python scripts/release/installer_smoke.py `
+            --installer release/installers/windows/GodotAIAgent-Setup-1.0.0.exe
+
+      - name: Upload installer smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-evidence
+          path: artifacts/installer-smoke.json
+          # 证据缺失即失败（R-06）。
+          if-no-files-found: error

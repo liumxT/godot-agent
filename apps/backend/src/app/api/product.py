@@ -35,6 +35,7 @@ from app.schemas.product import (
     UninstallRequest,
     UpdateManifestRequest,
     UpdateOperationRequest,
+    UpdateStageRequest,
 )
 from core.security.principal import (
     ACTION_E12_PRODUCT_CONFIGURE,
@@ -139,6 +140,7 @@ async def product_compatibility(
     architecture: str | None = None,
     godot_version: str | None = None,
     plugin_version: str | None = None,
+    backend_version: str | None = None,
     protocol_version: str | None = None,
     database_schema: str | None = None,
     credential_store: bool | None = None,
@@ -152,6 +154,7 @@ async def product_compatibility(
         "architecture": architecture,
         "godot_version": godot_version,
         "plugin_version": plugin_version,
+        "backend_version": backend_version,
         "protocol_version": protocol_version,
         "database_schema": database_schema,
         "credential_store": credential_store,
@@ -323,6 +326,7 @@ async def plugin_install_apply(
         payload.plan,
         confirmed=payload.confirmed,
         overwrite_user_modified=payload.overwrite_user_modified,
+        source_dir=payload.source_dir,
     )
     await _audit(
         request,
@@ -500,13 +504,35 @@ async def update_approve(request: Request, operation_id: str) -> dict[str, Any]:
 
 
 @router.post(
+    "/updates/operations/{operation_id}/stage",
+    summary="暂存更新包",
+    name="product_update_stage",
+    dependencies=UPDATE,
+)
+async def update_stage(
+    request: Request, operation_id: str, payload: UpdateStageRequest
+) -> dict[str, Any]:
+    result = await _service(request, "update_service", UpdateService).stage_package(
+        operation_id, source_path=payload.source_path
+    )
+    await _audit(request, action="product.update.stage", target=operation_id)
+    return result
+
+
+@router.post(
     "/updates/operations/{operation_id}/install",
     summary="安装更新",
     name="product_update_install",
     dependencies=UPDATE,
 )
-async def update_install(request: Request, operation_id: str) -> dict[str, Any]:
-    result = await _service(request, "update_service", UpdateService).install(operation_id)
+async def update_install(
+    request: Request,
+    operation_id: str,
+    install_dir: str | None = Query(default=None, max_length=1024),
+) -> dict[str, Any]:
+    result = await _service(request, "update_service", UpdateService).install(
+        operation_id, install_dir=install_dir
+    )
     await _audit(request, action="product.update.install", target=operation_id)
     return result
 

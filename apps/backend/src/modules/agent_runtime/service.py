@@ -355,6 +355,7 @@ class DefinitionRegistryService:
         budget: Mapping[str, Any] | None = None,
         max_concurrency: int | None = None,
         expected_version: int | None = None,
+        allow_published: bool = False,
     ) -> DefinitionView:
         now = self._clock()
         async with self._database.session() as session, transaction(session):
@@ -364,7 +365,7 @@ class DefinitionRegistryService:
                 raise NotFoundError(
                     "Agent Definition 不存在", details={"definition_id": definition_id}
                 )
-            if entity.current_version is not None:
+            if entity.current_version is not None and not allow_published:
                 raise AgentVersionImmutable(
                     "已发布的 Definition 不可修改，请发布新版本",
                     details={

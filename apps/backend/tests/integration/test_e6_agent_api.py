@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -13,13 +14,27 @@ import httpx
 from bootstrap.application import create_app
 from config.settings import load_settings
 from infrastructure.security.bootstrap import BootstrapTokenStore
-from modules.agent_runtime.execution import AgentExecutionService
-from modules.agent_runtime.instance import AgentInstanceService
+from modules.agent_runtime.model_binding import BoundModel
 from modules.model_gateway.registry import CapabilitySetting, ModelRegistryService
 from modules.prompt.service import PromptService
 from modules.task.service import AttemptService, TaskService
 
 MODEL_CAPABILITIES = ("TEXT_INPUT", "TEXT_OUTPUT", "TOOL_CALLING", "STRUCTURED_OUTPUT")
+
+
+class _HangingModelBinding:
+    """模型绑定桩：resolve 成功，generate 永远挂起，使 Loop 保持在 RUNNING。"""
+
+    async def resolve(self, snapshot, **kwargs):
+        return BoundModel(
+            provider_id="mpr_fake",
+            model_id="mdl_fake",
+            model_key="fake-1",
+            routing_reason="test-hanging",
+        )
+
+    async def generate(self, **kwargs):
+        await asyncio.Event().wait()
 
 
 @asynccontextmanager
@@ -112,6 +127,9 @@ async def _project_and_task(app, client, headers, tmp_path: Path) -> tuple[str, 
 
 async def test_agent_api_lifecycle_and_observability(tmp_path: Path) -> None:
     async with _running(tmp_path) as (app, client):
+        # Loop 在 startup 时已构造并持有真实 model 服务；直接替换其 _models 才能让桩生效。
+        agent_loop = app.state.services.get("agent_execution_loop")
+        agent_loop._models = _HangingModelBinding()
         await _register_model(app)
         token = await _session_for(app, client, "admin")
         headers = _bearer(token)
@@ -168,9 +186,19 @@ async def test_agent_api_lifecycle_and_observability(tmp_path: Path) -> None:
         assert started.status_code == 200, started.text
         assert started.json()["status"] == "RUNNING"
 
-        executions = app.state.services.get("agent_execution_service", AgentExecutionService)
-        instances = app.state.services.get("agent_instance_service", AgentInstanceService)
-        execution = await executions.start_execution(await instances.get(instance_id))
+        # start 必须真实触发 Loop 并创建 Execution（无需手工调用 start_execution）。
+        execution_list = await client.get(
+            f"/api/v1/agents/instances/{instance_id}/executions", headers=headers
+        )
+        for _ in range(100):
+            if execution_list.json()["items"]:
+                break
+            await asyncio.sleep(0.05)
+            execution_list = await client.get(
+                f"/api/v1/agents/instances/{instance_id}/executions", headers=headers
+            )
+        assert execution_list.json()["items"], "start 应自动创建 Execution"
+        execution_id = execution_list.json()["items"][0]["execution_id"]
 
         paused = await client.post(
             f"/api/v1/agents/instances/{instance_id}/pause",
@@ -192,23 +220,20 @@ async def test_agent_api_lifecycle_and_observability(tmp_path: Path) -> None:
             f"/api/v1/agents/instances/{instance_id}/executions", headers=headers
         )
         assert execution_list.status_code == 200
-        assert execution_list.json()["items"][0]["execution_id"] == execution.execution_id
+        assert any(item["execution_id"] == execution_id for item in execution_list.json()["items"])
 
-        fetched = await client.get(
-            f"/api/v1/agents/executions/{execution.execution_id}", headers=headers
-        )
+        fetched = await client.get(f"/api/v1/agents/executions/{execution_id}", headers=headers)
         assert fetched.status_code == 200
-        assert fetched.json()["budget_usage"] == {}
+        # start 真实触发 Loop 后，预算记账应反映已发生的迭代（而非空对象）。
+        assert fetched.json()["budget_usage"]["iterations"] >= 1
 
         missing_plan = await client.get(
-            f"/api/v1/agents/executions/{execution.execution_id}/plan", headers=headers
+            f"/api/v1/agents/executions/{execution_id}/plan", headers=headers
         )
         assert missing_plan.status_code == 404
         assert missing_plan.json()["error"]["code"] == "NOT_FOUND"
 
-        steps = await client.get(
-            f"/api/v1/agents/executions/{execution.execution_id}/steps", headers=headers
-        )
+        steps = await client.get(f"/api/v1/agents/executions/{execution_id}/steps", headers=headers)
         assert steps.status_code == 200
         assert steps.json()["items"] == []
 
@@ -224,13 +249,11 @@ async def test_agent_api_lifecycle_and_observability(tmp_path: Path) -> None:
         assert metrics.json()["agent_instance_count"] == 1
         assert metrics.json()["running_execution_count"] == 1
 
-        trace = await client.get(
-            f"/api/v1/agents/executions/{execution.execution_id}/trace", headers=headers
-        )
+        trace = await client.get(f"/api/v1/agents/executions/{execution_id}/trace", headers=headers)
         assert trace.status_code == 200, trace.text
         body = trace.json()
         assert body["instance"]["instance_id"] == instance_id
-        assert body["execution"]["execution_id"] == execution.execution_id
+        assert body["execution"]["execution_id"] == execution_id
         assert body["task"]["task_id"] == task_id
         assert body["attempt"]["attempt_id"] == attempt_id
 

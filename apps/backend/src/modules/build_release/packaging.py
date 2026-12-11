@@ -10,15 +10,17 @@
 
 from __future__ import annotations
 
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from core.errors import ArtifactHashMismatch, NotFoundError, PackageInvalid
 from core.security.tokens import utcnow
 from infrastructure.database.service import DatabaseService
 from infrastructure.database.transaction import transaction
-from modules.build_release.artifacts import ArtifactRegistryService
+from modules.build_release.artifacts import ArtifactRegistryService, _sha256_of_file
 from modules.build_release.models import (
     PACKAGE_CREATED,
     PACKAGE_REJECTED,
@@ -65,12 +67,33 @@ def _package_view(entity: PackageModel, manifest: PackageManifestModel | None) -
     )
 
 
+def _zip_arcname(raw: str) -> str:
+    """把制品清单路径规范化为 zip 内相对路径，拒绝绝对路径与上级逃逸。"""
+
+    parts = [part for part in Path(raw).parts if part not in ("", ".", "/")]
+    if not parts or any(part == ".." for part in parts) or Path(raw).is_absolute():
+        raise PackageInvalid("交付包文件路径非法", details={"path": raw})
+    return "/".join(parts)
+
+
 class PackagingService:
     """交付包封装与校验。"""
 
     def __init__(self, database: DatabaseService, *, artifacts: ArtifactRegistryService) -> None:
         self._database = database
         self._artifacts = artifacts
+
+    @staticmethod
+    def _write_zip(destination: Path, file_paths: dict[str, Path]) -> str:
+        """把真实制品文件写入 ZIP，返回读取校验后的真实 SHA-256。"""
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for raw_path, real_path in sorted(file_paths.items()):
+                archive.write(real_path, arcname=_zip_arcname(raw_path))
+        if not zipfile.is_zipfile(destination):
+            raise PackageInvalid("交付包写入后无法读取", details={"path": str(destination)})
+        return _sha256_of_file(destination)
 
     async def create_package(
         self,
@@ -85,6 +108,20 @@ class PackagingService:
             raise PackageInvalid("制品不属于该项目", details={"artifact_id": artifact_id})
         if not artifact.files:
             raise PackageInvalid("制品缺少文件清单", details={"artifact_id": artifact_id})
+        package_digest = ""
+        zip_destination: Path | None = None
+        if storage_reference and format == "zip":
+            zip_destination = Path(storage_reference)
+            file_paths = await self._artifacts.artifact_file_paths(artifact_id)
+            missing = [
+                str(item["path"]) for item in artifact.files if str(item["path"]) not in file_paths
+            ]
+            if missing:
+                raise PackageInvalid(
+                    "制品文件缺失，无法创建真实交付包",
+                    details={"artifact_id": artifact_id, "missing": missing},
+                )
+            package_digest = self._write_zip(zip_destination, file_paths)
         now = utcnow()
         async with self._database.session() as session, transaction(session):
             repo = PackageRepository(session)
@@ -97,6 +134,8 @@ class PackagingService:
                 "package_version": version,
                 "files": list(artifact.files),
             }
+            if package_digest:
+                manifest["package_digest"] = package_digest
             manifest_hash = _hash_payload(manifest)
             package_hash = _hash_payload(
                 {
@@ -106,6 +145,7 @@ class PackagingService:
                     "package_version": version,
                 }
             )
+            reference = str(zip_destination) if zip_destination is not None else storage_reference
             entity = PackageModel(
                 package_id=_new_id("pkg"),
                 project_id=project_id,
@@ -114,7 +154,7 @@ class PackagingService:
                 format=format,
                 manifest_hash=manifest_hash,
                 package_hash=package_hash,
-                storage_reference=storage_reference,
+                storage_reference=reference,
                 status=PACKAGE_CREATED,
                 created_at=now,
             )
@@ -195,6 +235,21 @@ class PackagingService:
         if expected_package_hash != view.package_hash:
             await self._mark_rejected(package_id)
             raise PackageInvalid("交付包包哈希不一致", details={"package_id": package_id})
+        # 真实 ZIP 包必须重新读取落盘文件并比对摘要，防御自报通过。
+        expected_digest = str(view.manifest.get("package_digest", ""))
+        if expected_digest:
+            reference = view.storage_reference
+            path = Path(reference) if reference else None
+            if path is None or not path.is_file():
+                await self._mark_rejected(package_id)
+                raise PackageInvalid(
+                    "交付包文件缺失，无法校验真实内容", details={"package_id": package_id}
+                )
+            if not zipfile.is_zipfile(path) or _sha256_of_file(path) != expected_digest:
+                await self._mark_rejected(package_id)
+                raise ArtifactHashMismatch(
+                    "交付包实际内容摘要不一致", details={"package_id": package_id}
+                )
         async with self._database.session() as session, transaction(session):
             entity = await PackageRepository(session).get(package_id)
             assert entity is not None

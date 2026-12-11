@@ -10,7 +10,11 @@
     .\\.venv\\Scripts\\python.exe ..\\..\\scripts\\testing\\check_all.py
 
 可通过环境变量 ``GODOT_BIN`` 指定 Godot 可执行文件；未指定时尝试 PATH
-中的 ``godot``，仍找不到则 Godot 检查记为 SKIP。
+中的 ``godot``，仍找不到则 Godot 检查记为 SKIP。CI 通过
+``CHECK_ALL_REQUIRE_GODOT=1`` 禁止 SKIP：找不到二进制时阶段直接失败。
+
+Godot 阶段的用例计数断言复用 ``godot_probe.py``（契约样例 ≥50、E3 ≥102），
+报告与 JSON 均记录提交 SHA（E13-B10）。
 """
 
 from __future__ import annotations
@@ -26,6 +30,9 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import godot_probe  # noqa: E402  同目录 Godot 探针门禁（E13-B10）
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "apps" / "backend"
@@ -70,17 +77,6 @@ SENSITIVE_CONTENT = (
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
 )
 ALLOWED_ENV_FILES = {".env.example"}
-_GODOT_TEST_SUMMARY = re.compile(r"^godot tests: (\d+)/(\d+) passed$", re.MULTILINE)
-
-
-def _godot_test_summary(output: str) -> tuple[int, int] | None:
-    """提取 Godot 测试运行器的汇总行，返回 (passed, total)。"""
-
-    matches = _GODOT_TEST_SUMMARY.findall(output)
-    if not matches:
-        return None
-    passed, total = matches[-1]
-    return int(passed), int(total)
 
 
 @dataclass
@@ -190,35 +186,31 @@ def stage_backend_tests() -> str:
     return output.splitlines()[-1] if output else "Backend 测试通过"
 
 
+REQUIRE_GODOT_ENV = "CHECK_ALL_REQUIRE_GODOT"
+
+
 def _godot_binary() -> str | None:
     configured = os.environ.get("GODOT_BIN")
     if configured and Path(configured).exists():
         return configured
-    return shutil.which("godot") or shutil.which("godot4")
-
-
-def _godot_env(name: str) -> dict[str, str]:
-    """为 Godot 编辑器提供隔离的配置与用户数据目录。
-
-    多个 Godot 实例共用全局编辑器设置（Windows 的 APPDATA、Linux 的 XDG）
-    时会争用 editor_settings 与 user:// 文件，导致设置写盘失败、凭证读写失败。
-    每个阶段使用独立目录，既避免争用，也不会污染开发者本机的真实设置。
-    """
-
-    config_root = ROOT / "artifacts" / "godot-config" / name
-    config_root.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env["APPDATA"] = str(config_root)
-    env["XDG_CONFIG_HOME"] = str(config_root / "config")
-    env["XDG_DATA_HOME"] = str(config_root / "data")
-    return env
+    found = shutil.which("godot") or shutil.which("godot4")
+    if found:
+        return found
+    if os.environ.get(REQUIRE_GODOT_ENV) == "1":
+        raise AssertionError(
+            "未找到 Godot 可执行文件，且 "
+            f"{REQUIRE_GODOT_ENV}=1 不允许 SKIP："
+            f"GODOT_BIN={configured or '未设置'}，PATH 中也没有 godot/godot4。"
+            "请在运行前下载 Godot 并设置 GODOT_BIN。"
+        )
+    return None
 
 
 def stage_godot() -> str:
     binary = _godot_binary()
     if binary is None:
         return "SKIP: 未找到 Godot，可设置 GODOT_BIN"
-    env = _godot_env("plugin")
+    env = godot_probe.godot_env("plugin")
     code, output = _run(
         [binary, "--headless", "--path", str(GODOT_PROJECT), "--editor", "--quit"],
         ROOT,
@@ -228,70 +220,30 @@ def stage_godot() -> str:
         raise AssertionError(output[-2000:])
     # 等待上一个编辑器实例释放项目缓存与编辑器设置文件。
     time.sleep(1.5)
-    code, output = _run(
-        [
-            binary,
-            "--headless",
-            "--path",
-            str(GODOT_PROJECT),
-            "--editor",
-            "--quit-after",
-            "600",
-            "--",
-            "--contract-test",
-        ],
-        ROOT,
-        env=env,
-    )
-    if code != 0:
-        raise AssertionError(output[-2000:])
-    return "插件加载与契约探针通过"
+    outcome = godot_probe.run_probe("contract", binary, project=GODOT_PROJECT, env=env)
+    if not outcome.ok:
+        raise AssertionError(outcome.log_text())
+    return f"插件加载通过；{outcome.detail}"
 
 
 def stage_godot_bridge() -> str:
     binary = _godot_binary()
     if binary is None:
         return "SKIP: 未找到 Godot，可设置 GODOT_BIN"
-    command = [
-        binary,
-        "--headless",
-        "--path",
-        str(GODOT_PROJECT),
-        "--editor",
-        "--quit-after",
-        "6000",
-        "--",
-        "--e3-test",
-    ]
-    summary: tuple[int, int] | None = None
-    last_output = ""
-    env = _godot_env("bridge")
-    for attempt in range(2):
-        # Godot 编辑器退出后仍可能在保存项目缓存，紧接着启动会读到旧锁并异常退出。
-        # 前序阶段会留下导入/设置写盘线程，启动扫描被拖慢时 1200 帧可能不足以跑完测试，
-        # 因此给测试运行器留出更大的帧数上限；测试完成会主动 quit，不影响正常耗时。
+    env = godot_probe.godot_env("bridge")
+    outcome = None
+    for _attempt in range(2):
+        # Godot 编辑器退出后仍可能在保存项目缓存，紧接着启动会读到旧锁并异常退出；
+        # 前序阶段会留下导入/设置写盘线程，启动扫描变慢时需更大的帧数上限
+        # （见 godot_probe.PROBES 的 quit_after），测试完成会主动 quit。
         time.sleep(3.0)
-        code, output = _run(command, ROOT, env=env)
-        last_output = output
-        summary = _godot_test_summary(output)
-        if summary is not None:
-            passed, total = summary
-            if passed == total:
-                # Windows 上编辑器设置文件偶发写盘失败会让 Godot 退出码非 0，
-                # 只要测试摘要显示全部通过就按摘要判定，避免误报。
-                note = "" if code == 0 else f"（Godot 退出码 {code}，按测试摘要判定）"
-                return f"godot tests: {passed}/{total} passed{note}"
-        elif code == 0:
-            return "Godot E3 测试通过"
-        if attempt == 0:
-            continue
-    if summary is not None:
-        failures = [line.strip() for line in last_output.splitlines() if "[FAIL]" in line][-10:]
-        detail = f"Godot E3 测试未全部通过：{summary[0]}/{summary[1]} passed"
-        if failures:
-            detail += "\n" + "\n".join(failures)
-        raise AssertionError(detail + "\n" + last_output[-1200:])
-    raise AssertionError(last_output[-2000:])
+        outcome = godot_probe.run_probe("e3", binary, project=GODOT_PROJECT, env=env)
+        # 仅在摘要有效（用例数达标且全通过）时提前返回，其余走最终判定。
+        if outcome.ok:
+            return outcome.detail
+    if outcome is None:  # pragma: no cover - 循环至少执行一次
+        raise AssertionError("Godot E3 探针未执行")
+    raise AssertionError(outcome.log_text())
 
 
 STAGES: tuple[tuple[str, Callable[[], str]], ...] = (
@@ -308,10 +260,13 @@ STAGES: tuple[tuple[str, Callable[[], str]], ...] = (
 
 def _write_report(results: list[StageResult], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    commit = godot_probe.commit_sha()
+    generated_at = time.strftime("%Y-%m-%d %H:%M:%S")
     lines = [
         "# E0 CI 检查报告",
         "",
-        f"- 生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"- 提交: {commit}",
+        f"- 生成时间: {generated_at}",
         f"- 总计: {len(results)} 项，失败 {sum(r.status == 'FAIL' for r in results)} 项",
         "",
         "| 阶段 | 结果 | 耗时(ms) | 说明 |",
@@ -322,7 +277,15 @@ def _write_report(results: list[StageResult], path: Path) -> None:
         lines.append(f"| {result.name} | {result.status} | {result.duration_ms} | {detail} |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.with_suffix(".json").write_text(
-        json.dumps([asdict(result) for result in results], ensure_ascii=False, indent=2),
+        json.dumps(
+            {
+                "commit": commit,
+                "generated_at": generated_at,
+                "stages": [asdict(result) for result in results],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
 

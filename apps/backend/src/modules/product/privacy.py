@@ -14,6 +14,7 @@ import json
 import uuid
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from core.errors import ValidationFailed
@@ -145,6 +146,7 @@ class PrivacyService:
         if not confirmed:
             raise ValidationFailed("删除本地数据必须由用户确认")
         deleted = 0
+        deleted_files = 0
         async with self._database.session() as session, transaction(session):
             if scope == "telemetry":
                 consent = await TelemetryConsentRepository(session).get_latest()
@@ -154,6 +156,12 @@ class PrivacyService:
             else:
                 bundles = await SupportBundleRepository(session).list_latest()
                 for bundle in bundles:
+                    if bundle.path:
+                        try:
+                            Path(bundle.path).unlink(missing_ok=True)
+                            deleted_files += 1
+                        except OSError:
+                            pass
                     await session.delete(bundle)
                     deleted += 1
                 crashes = await CrashReportRepository(session).list_latest()
@@ -164,6 +172,7 @@ class PrivacyService:
         return {
             "scope": scope,
             "deleted_records": deleted,
+            "deleted_files": deleted_files,
             "project_files_touched": False,
             "preserved": ["godot_project_source", "godot_project_assets"],
         }

@@ -1,7 +1,7 @@
 # E12 验收报告：Productization
 
 > 验收日期：2026-11-27
-> 范围：[E12.md](../../完整开发计划细分/E12.md) T01–T20
+> 范围：[E12.md](plans/E12.md) T01–T20
 > 结论：**PASS（GA Ready）**，已知限制见第 9 节。
 
 ## 1. 交付范围
@@ -15,12 +15,12 @@
 | E12-T05 License 与 Entitlement | License 状态机、离线宽限、时钟异常、Feature Flag 默认关闭 | `licensing.py`、T05 测试 |
 | E12-T06 更新通道与发布管理 | DEV/BETA/STABLE、清单签名、哈希、批准、禁止降级 | `updates.py`、T06 测试 |
 | E12-T07 升级与数据库迁移 | 目标 schema、降级阻断、强制备份、受限执行、失败恢复标记 | `migrations.py`、T07 测试 |
-| E12-T08 回滚与恢复 | 恢复点、状态检查、UNKNOWN 人工核实、保留用户数据 | `recovery.py`、T08 测试、[Runbook](../04-operations/runbooks.md) |
+| E12-T08 回滚与恢复 | 恢复点、状态检查、UNKNOWN 人工核实、保留用户数据 | `recovery.py`、T08 测试、[Runbook](../07-operations/runbooks.md) |
 | E12-T09 兼容性矩阵与环境诊断 | 平台/Godot/Python/协议/schema/凭据/磁盘检查，UNKNOWN 不通过 | `compatibility.py`、T09 测试 |
 | E12-T10 安全加固与威胁模型 | 产品动作 RBAC、Agent 拒绝、签名与哈希、审计、确认门禁 | `core/security/{principal,policy}.py`、T10/T19 测试 |
 | E12-T11 隐私与数据治理 | 遥测默认 OFF、类别选择、上下文预览、导出与删除范围 | `privacy.py`、T11 测试 |
 | E12-T12 可观测性与诊断 | 错误目录、脱敏、支持包、崩溃报告 LOCAL_ONLY、健康聚合 | `diagnostics.py`、`service.py`、T12 测试 |
-| E12-T13 文档与 Onboarding | [用户指南](../05-product/user-guide.md)、[开发者指南](../05-product/developer-guide.md)、[运维手册](../04-operations/runbooks.md) | 文档索引、发布目录说明 |
+| E12-T13 文档与 Onboarding | [用户指南](../05-product/user-guide.md)、[开发者指南](../05-product/developer-guide.md)、[运维手册](../07-operations/runbooks.md) | 文档索引、发布目录说明 |
 | E12-T14 UX 与产品流程 | 安装/首运/配置/更新/恢复/隐私 API 与状态机；现有管理页复用 | `app/api/product.py`、OpenAPI 路由校验 |
 | E12-T15 性能与资源管理 | 产品健康检查、操作状态与积压可见；沿用 E1 性能基线 | `/product/health`、`scripts/testing/perf_e1.py` |
 | E12-T16 可靠性与长期运行 | 幂等、状态机、未完成操作扫描、恢复协调、审计 | 各服务 `get_latest` / `list_unfinished` / 恢复测试 |
@@ -81,7 +81,7 @@
   平台支持等级、隐私与故障排查。
 - [开发者指南](../05-product/developer-guide.md)：模块边界、版本与契约、API 摘要、
   状态机、扩展点、迁移与测试。
-- [运维手册](../04-operations/runbooks.md)：安装/更新/迁移失败、恢复、数据库损坏、
+- [运维手册](../07-operations/runbooks.md)：安装/更新/迁移失败、恢复、数据库损坏、
   凭据、模型、安全事件、支持包、长期运行、发布与下线。
 - [发布目录说明](../../release/README.md) 与 `scripts/release/build_product.py`。
 - 产品 API 均带 summary/tags，路由校验通过（`test_api_routing.py`）。

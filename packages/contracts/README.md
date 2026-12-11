@@ -7,6 +7,8 @@ Backend 与 Godot Plugin 之间唯一的数据协议事实源。任何跨进程�
 ```
 packages/contracts/
 ├── api/       请求与响应
+├── bridge/    编辑器桥接消息
+├── chat/      对话、流式事件与工具审批
 ├── events/    事件
 ├── errors/    错误结构与错误码
 ├── common/    协议常量
@@ -118,6 +120,23 @@ cd apps/backend
 & "<Godot 4.5.1 console exe>" --headless --editor --path apps/godot-plugin `
   --quit-after 600 -- --contract-test
 ```
+
+## 对话协议（chat/）
+
+| 文件 | 说明 |
+| --- | --- |
+| `chat/session.schema.json` | 对话会话视图 |
+| `chat/message.schema.json` | 消息、工具调用与 token 用量 |
+| `chat/stream-event.schema.json` | 流式对话事件，`sequence` 单调递增用于续传 |
+| `chat/approval.schema.json` | 写文件 / 执行命令的审批单 |
+| `chat/request.schema.json` | 新建会话 / 发送消息 / 审批决定 |
+
+约束：
+
+1. ID 前缀：会话 `chs_`、消息 `msg_`、工具调用 `tcl_`、审批 `apr_`，均为前缀加 12 位小写字母数字。
+2. 引用文件与目标路径只允许 `res://` 或 `user://`，禁止绝对路径与 `..`。
+3. 敏感文件默认拒绝；审批单 `sensitive: true` 时 `reason_required` 必须为 `true`，弹窗默认操作为拒绝。
+4. 流事件 `type` 只允许契约枚举值，未知类型视为协议错误。
 
 ## 版本演进
 

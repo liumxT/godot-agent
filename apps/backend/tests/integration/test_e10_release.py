@@ -11,6 +11,7 @@ import pytest
 from bootstrap.application import create_app
 from config.settings import load_settings
 from core.errors import (
+    DistributionInvalid,
     ReleaseApprovalMismatch,
     ReleaseApprovalRequired,
     ReleaseStateInvalid,
@@ -18,6 +19,7 @@ from core.errors import (
     SigningUnknown,
 )
 from modules.build_release.artifacts import ArtifactRegistryService
+from modules.build_release.distribution import LocalDistributionAdapter
 from modules.build_release.packaging import PackagingService
 from modules.build_release.release_approvals import ReleaseApprovalService
 from modules.build_release.release_candidates import ReleaseCandidateService
@@ -96,7 +98,7 @@ async def _ready_candidate(app, project_id: str, artifact_id: str):
     await smoke.record_smoke_test(
         project_id=project_id,
         artifact_id=artifact_id,
-        checks=[{"name": "launch", "status": "PASSED"}],
+        checks=[{"name": "launch", "status": "PASSED", "evidence_reference": "ev-launch"}],
     )
     result = await candidates.validate_candidate(candidate.release_candidate_id)
     assert result.ready is True
@@ -281,3 +283,65 @@ async def test_local_release_withdraw_removes_delivery(tmp_path: Path) -> None:
         withdrawn = await releases.withdraw_release(release.release_id)
         assert withdrawn.status == "WITHDRAWN"
         assert not delivered.exists()
+
+
+@pytest.mark.asyncio
+async def test_release_rejects_source_path_escape(tmp_path: Path) -> None:
+    """TR-8.1：交付源路径含 .. 逃逸项目目录时必须拒绝。"""
+
+    async with _running(tmp_path) as app:
+        project_id, _root = await _project(app, tmp_path)
+        outside = tmp_path / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        payload = b"EVIL"
+        (outside / "evil.exe").write_bytes(payload)
+        artifacts = _service(app, "artifact_registry_service", ArtifactRegistryService)
+        artifact = await artifacts.register_artifact(
+            project_id=project_id,
+            platform="WINDOWS",
+            architecture="x86_64",
+            storage_reference="../outside/evil.exe",
+            files=[{"path": "../outside/evil.exe", "size": len(payload), "hash": _digest(payload)}],
+            format="exe",
+        )
+        artifact = await artifacts.mark_verified(artifact.artifact_id)
+        candidate = await _ready_candidate(app, project_id, artifact.artifact_id)
+        approvals = _service(app, "release_approval_service", ReleaseApprovalService)
+        approval = await approvals.request_approval(
+            release_candidate_id=candidate.release_candidate_id,
+            distribution_channel="LOCAL_EXPORT",
+        )
+        await approvals.approve(approval.approval_id, approved_by="owner-1")
+        releases = _service(app, "release_manager_service", ReleaseManagerService)
+        release = await releases.create_release(
+            release_candidate_id=candidate.release_candidate_id,
+            approval_id=approval.approval_id,
+            channel="LOCAL_EXPORT",
+        )
+        await releases.authorize_release(release.release_id)
+        target = tmp_path / "delivery"
+        target.mkdir()
+        with pytest.raises(DistributionInvalid):
+            await releases.start_release(release.release_id, target_reference=str(target))
+        assert not (target / "evil.exe").exists()
+
+
+@pytest.mark.asyncio
+async def test_distribution_digest_mismatch_fails(tmp_path: Path, monkeypatch) -> None:
+    """TR-8.2：复制后内容与源制品摘要不一致时必须失败，不得假成功。"""
+
+    from modules.build_release import distribution as distribution_module
+
+    source = tmp_path / "source.exe"
+    source.write_bytes(b"GOOD")
+    target = tmp_path / "out"
+    target.mkdir()
+
+    def _tampered_copy(_src, dst, *args, **kwargs):
+        Path(dst).write_bytes(b"TAMPERED")
+
+    monkeypatch.setattr(distribution_module.shutil, "copy2", _tampered_copy)
+    result = await LocalDistributionAdapter().submit_release(
+        source_path=source, target_reference=str(target), version="1.0.0"
+    )
+    assert result.status == "FAILED"

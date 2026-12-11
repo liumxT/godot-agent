@@ -9,6 +9,7 @@ import pytest
 
 from bootstrap.application import create_app
 from config.settings import load_settings
+from core.errors import NotFoundError
 from modules.project_registry.service import ProjectRegistryService
 from modules.verification.debugger import DebuggerErrorInput
 from modules.verification.models import (
@@ -68,7 +69,10 @@ async def test_runtime_environment_lifecycle(tmp_path: Path) -> None:
         assert fetched.environment_id == created.environment_id
 
         updated = await service.update_runtime_environment(
-            created.environment_id, status=RUNTIME_ENV_BUSY, runtime_instance_id="inst_9"
+            created.environment_id,
+            project_id=project_id,
+            status=RUNTIME_ENV_BUSY,
+            runtime_instance_id="inst_9",
         )
         assert updated.status == RUNTIME_ENV_BUSY
         assert updated.runtime_instance_id == "inst_9"
@@ -76,6 +80,41 @@ async def test_runtime_environment_lifecycle(tmp_path: Path) -> None:
         page = await service.list_runtime_environments(project_id, status=RUNTIME_ENV_BUSY)
         assert page["total"] == 1
         assert page["items"][0].environment_id == created.environment_id
+
+
+@pytest.mark.asyncio
+async def test_runtime_environment_update_rejects_cross_project_without_dirty_write(
+    tmp_path: Path,
+) -> None:
+    # AC-6 / TR-6.1: 用项目 A 的 project_id 更新项目 B 的环境必须在写入前失败，
+    # 且项目 B 的数据不被提交（无脏写）。
+    async with _running(tmp_path) as app:
+        service = _service(app)
+        project_b = await _project(app, tmp_path)
+        created = await service.register_runtime_environment(
+            project_id=project_b,
+            project_revision="rev-1",
+            godot_version="4.3",
+            platform="windows",
+            display_resolution="1920x1080",
+            renderer="vulkan",
+            test_configuration={"headless": False},
+        )
+        original = await service.get_runtime_environment(created.environment_id)
+
+        # 传入与环境归属不同的 project_id（模拟跨项目请求）。
+        with pytest.raises(NotFoundError):
+            await service.update_runtime_environment(
+                created.environment_id,
+                project_id="proj-other-not-authorized",
+                status=RUNTIME_ENV_BUSY,
+                runtime_instance_id="inst_x",
+            )
+
+        # 鉴权在写入前失败：项目 B 的环境保持原值，无脏写。
+        refreshed = await service.get_runtime_environment(created.environment_id)
+        assert refreshed.status == original.status
+        assert refreshed.runtime_instance_id == original.runtime_instance_id
 
 
 @pytest.mark.asyncio

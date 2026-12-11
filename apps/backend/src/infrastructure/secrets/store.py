@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Mapping
 from typing import Protocol
 
 from core.errors import ConfigError
@@ -97,6 +99,75 @@ class KeyringSecretStore:
             return
         except Exception as exc:
             raise ConfigError("删除系统凭证失败", details={"secret": name}) from exc
+
+
+SOURCE_ENV = "ENV"
+SOURCE_STORE = "STORE"
+SOURCE_MISSING = "MISSING"
+
+
+class EnvFirstSecretStore:
+    """环境变量优先、底层存储兜底的包装。
+
+    只对 ``env_map`` 中显式登记的名称生效，其余名称原样转发，
+    避免用环境变量覆盖客户端凭证等其他密钥。
+
+    进程内通过 :meth:`set` 保存过的名称会立即以保存值生效，不再被旧的
+    环境变量遮蔽；否则用户在前端保存新 Key 后，运行中的后端仍会继续使用
+    启动时的环境变量，表现为“Key 怎么都换不掉”。
+    """
+
+    def __init__(self, store: SecretStore, env_map: Mapping[str, str]) -> None:
+        self._store = store
+        self._env_map = dict(env_map)
+        self._overridden: set[str] = set()
+
+    def get(self, name: str) -> str | None:
+        env_name = self._env_map.get(name)
+        if env_name and name not in self._overridden:
+            value = os.environ.get(env_name)
+            if value and value.strip():
+                return value.strip()
+        return self._store.get(name)
+
+    def set(self, name: str, value: str) -> None:
+        self._store.set(name, value)
+        self._overridden.add(name)
+
+    def delete(self, name: str) -> None:
+        self._store.delete(name)
+        self._overridden.discard(name)
+
+    def source(self, name: str) -> str:
+        """返回当前生效的来源：``ENV`` / ``STORE`` / ``MISSING``。"""
+
+        env_name = self._env_map.get(name)
+        if env_name and name not in self._overridden:
+            value = os.environ.get(env_name)
+            if value and value.strip():
+                return SOURCE_ENV
+        return SOURCE_STORE if self._store.get(name) else SOURCE_MISSING
+
+    def describe(self, name: str) -> dict[str, object]:
+        """返回可安全展示的凭据状态（从未包含明文）。"""
+
+        value = self.get(name)
+        return {
+            "name": name,
+            "configured": bool(value),
+            "source": self.source(name),
+            "masked": mask_secret(value),
+        }
+
+
+def mask_secret(value: str | None) -> str:
+    """只保留尾 4 位用于人工核对，绝不返回完整密钥。"""
+
+    if not value:
+        return ""
+    if len(value) <= 4:
+        return "****"
+    return "****" + value[-4:]
 
 
 def require_secret(store: SecretStore, name: str) -> str:

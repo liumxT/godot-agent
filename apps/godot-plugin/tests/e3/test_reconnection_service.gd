@@ -50,6 +50,16 @@ class FakeEventSync extends RefCounted:
 		return "req_events_since"
 
 
+class FakeEventSyncSignal extends RefCounted:
+	signal catch_up_completed(last_sequence: int)
+
+	var since_calls := 0
+
+	func request_since(_after: int = -1) -> String:
+		since_calls += 1
+		return "req_events_since"
+
+
 func _init() -> void:
 	suite_name = "t12_reconnection"
 
@@ -65,8 +75,8 @@ func _make_service(timeout: float = 5.0):
 	return service
 
 
-func _success() -> Dictionary:
-	return {"success": true, "data": {}, "error": null}
+func _success(request_id: String = "") -> Dictionary:
+	return {"success": true, "request_id": request_id, "data": {}, "error": null}
 
 
 func _failure(code: String) -> Dictionary:
@@ -146,7 +156,7 @@ func test_sequence_gap_uses_snapshot() -> void:
 	service.stop("test")
 
 
-## T12-UT-004：基准快照缺失时重新采集并提交，不直接失败。
+## T12-UT-004：基准快照缺失时重新采集并提交；必须等待提交成功响应才 READY。
 func test_missing_snapshot_recaptures() -> void:
 	var service = _make_service()
 	var session := FakeSession.new()
@@ -163,8 +173,63 @@ func test_missing_snapshot_recaptures() -> void:
 	session.respond("bridge.events.since", _success())
 
 	assert_eq(snapshot.submit_calls, 1)
+	# 提交后不得立即 READY，需等待本次提交的成功响应。
+	assert_eq(service.reconnect_state(), "RECOVERING")
+	# 无关 request_id 的响应不应解除等待。
+	session.respond("editor.snapshot", _success("req_unrelated"))
+	assert_eq(service.reconnect_state(), "RECOVERING")
+	session.respond("editor.snapshot", _success("req_snapshot_submit"))
 	assert_eq(service.reconnect_state(), "READY")
 	assert_eq(str(service.status()["detail"]), "SNAPSHOT_RECAPTURED")
+	service.stop("test")
+
+
+## T12-UT-007：补采提交失败时进入 UNKNOWN，受保护操作保持暂停。
+func test_snapshot_submit_failure_marks_unknown() -> void:
+	var service = _make_service()
+	var session := FakeSession.new()
+	var snapshot := FakeSnapshot.new()
+	var events := FakeEventSync.new()
+	service.attach_session(session)
+	service.attach_snapshot(snapshot)
+	service.attach_event_sync(events)
+
+	session.connection_changed.emit("CONNECTION_LOST", "")
+	service.tick(0.6)
+	session.session_established.emit({})
+	session.respond("editor.snapshot", _failure("SNAPSHOT_UNAVAILABLE"))
+	session.respond("editor.snapshot", {
+		"success": false,
+		"request_id": "req_snapshot_submit",
+		"data": {},
+		"error": {"code": "SNAPSHOT_REJECTED", "message": ""},
+	})
+
+	assert_eq(service.reconnect_state(), "UNKNOWN")
+	assert_true(service.is_protected_paused())
+	assert_eq(str(service.status()["error_code"]), "SNAPSHOT_REJECTED")
+	service.stop("test")
+
+
+## T12-UT-008：事件未真正追平前保持 RECOVERING，catch_up 后才 READY。
+func test_ready_only_after_catch_up_completed() -> void:
+	var service = _make_service()
+	var session := FakeSession.new()
+	var snapshot := FakeSnapshot.new()
+	var events := FakeEventSyncSignal.new()
+	service.attach_session(session)
+	service.attach_snapshot(snapshot)
+	service.attach_event_sync(events)
+
+	session.connection_changed.emit("CONNECTION_LOST", "")
+	service.tick(0.6)
+	session.session_established.emit({})
+	session.respond("editor.snapshot", _success())
+	session.respond("bridge.events.since", _success())
+	assert_eq(service.reconnect_state(), "RECOVERING")
+
+	events.catch_up_completed.emit(10)
+	assert_eq(service.reconnect_state(), "READY")
 	service.stop("test")
 
 

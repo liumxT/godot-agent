@@ -101,6 +101,56 @@ func test_buttons_emit_signals() -> void:
 	panel.free()
 
 
+## T17-UT-004：模型 Key 仅非空提交，输入框为密码模式。
+func test_model_key_submission() -> void:
+	var panel = ConnectionPanel.new()
+	var keys: Array = []
+	panel.model_key_submitted.connect(func(key): keys.append(key))
+
+	assert_true(panel.model_key_secret())
+	panel.set_model_key_text("   ")
+	panel.press_save_model_key()
+	assert_eq(keys.size(), 0)
+	assert_true(panel.model_key_status_text().contains("请输入"))
+
+	panel.set_model_key_text("  sk-test-value  ")
+	panel.press_save_model_key()
+	assert_eq(keys.size(), 1)
+	assert_eq(str(keys[0]), "sk-test-value")
+	panel.free()
+
+
+## T17-UT-005：仅在已连接时允许保存模型 Key。
+func test_model_key_enabled_with_connection() -> void:
+	var panel = ConnectionPanel.new()
+	panel.render(_status({"connection": "DISCONNECTED", "error_code": "BACKEND_NOT_STARTED"}))
+	assert_false(panel.is_model_key_enabled())
+	panel.render(_status())
+	assert_true(panel.is_model_key_enabled())
+	panel.free()
+
+
+## T17-UT-006：权限选择器仅连接后可用，切换时回传 R2 / R3。
+func test_agent_permission_selection() -> void:
+	var panel = ConnectionPanel.new()
+	var changes: Array = []
+	panel.agent_permission_changed.connect(func(value): changes.append(value))
+
+	panel.render(_status({"connection": "DISCONNECTED"}))
+	assert_false(panel.is_agent_permission_enabled())
+
+	panel.render(_status())
+	assert_true(panel.is_agent_permission_enabled())
+	panel.set_agent_permission("R2", "当前：R2")
+	assert_eq(panel.agent_permission_value(), "R2")
+	assert_eq(panel.agent_permission_status_text(), "当前：R2")
+
+	panel.call("_on_permission_selected", 1)
+	assert_eq(changes.size(), 1)
+	assert_eq(str(changes[0]), "R3")
+	panel.free()
+
+
 ## T17-IT-001：生命周期启用默认服务时注册连接面板，关闭时释放。
 func test_lifecycle_registers_and_releases_panel() -> void:
 	CredentialsStore.new().clear()
@@ -108,11 +158,14 @@ func test_lifecycle_registers_and_releases_panel() -> void:
 	var lifecycle = PluginLifecycle.new()
 
 	assert_true(lifecycle.enable(host, 3, "0.1.0", true))
-	assert_eq(host.docks.size(), 2)
+	assert_eq(host.docks.size(), 3)
 	var panel = lifecycle.get("_connection_panel")
 	assert_not_null(panel)
 	assert_eq(str(panel.call("state_text")), "未连接")
 	assert_true(str(panel.call("hint_text")).contains("登记"))
+	var chat_panel = lifecycle.get("_chat_panel")
+	assert_not_null(chat_panel)
+	assert_eq(str(chat_panel.name), "AI 助手")
 
 	lifecycle.disable("test")
 	assert_eq(host.docks.size(), 0)

@@ -40,6 +40,9 @@ ACTION_E5_TOOL_READ = "tool.read"
 ACTION_E5_TOOL_MANAGE = "tool.manage"
 ACTION_E5_MODEL_READ = "model.read"
 ACTION_E5_MODEL_MANAGE = "model.manage"
+ACTION_E5_CHAT_READ = "chat.read"
+ACTION_E5_CHAT_SEND = "chat.send"
+ACTION_E5_CHAT_MANAGE = "chat.manage"
 ACTION_E6_AGENT_READ = "agent.read"
 ACTION_E6_AGENT_MANAGE = "agent.manage"
 ACTION_E7_MULTI_AGENT_READ = "multi_agent.read"
@@ -202,6 +205,9 @@ E5_PROJECT_ACTIONS = frozenset(
         ACTION_E5_TOOL_MANAGE,
         ACTION_E5_MODEL_READ,
         ACTION_E5_MODEL_MANAGE,
+        ACTION_E5_CHAT_READ,
+        ACTION_E5_CHAT_SEND,
+        ACTION_E5_CHAT_MANAGE,
     }
 )
 

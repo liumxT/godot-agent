@@ -18,28 +18,43 @@ from app.schemas.agent_runtime import (
     AgentInstanceActionRequest,
     AgentInstanceCreateRequest,
     AgentResumeRequest,
+    BuiltinAgentPermissionRequest,
 )
-from core.errors import NotFoundError, PermissionDenied
+from core.errors import (
+    AgentLoopSpawnFailed,
+    AgentStateInvalid,
+    NotFoundError,
+    PermissionDenied,
+    VersionConflict,
+)
+from core.logging import get_logger
 from core.security.principal import ACTION_E6_AGENT_MANAGE, ACTION_E6_AGENT_READ
 from core.security.tokens import isoformat
+from core.tasks import BackgroundTaskManager
 from modules.agent_runtime.control import AgentControlService
 from modules.agent_runtime.events import AgentEventService, format_event
 from modules.agent_runtime.execution import AgentExecutionService, ExecutionView
+from modules.agent_runtime.generic import GenericAgentService
 from modules.agent_runtime.instance import (
     AgentInstanceService,
     ConfigSnapshotView,
     InstanceView,
 )
 from modules.agent_runtime.lifecycle import AgentLifecycleService
+from modules.agent_runtime.loop import AgentExecutionLoop
 from modules.agent_runtime.observability import AgentObservabilityService
 from modules.agent_runtime.planning import PlanningService, PlanView, StepView
+from modules.agent_runtime.run_registry import AgentInstanceRunRegistry
 from modules.agent_runtime.service import DefinitionRegistryService, DefinitionView
+from modules.agent_runtime.worker import run_loop_safe
 from modules.task.service import TaskService
 
 router = APIRouter(
     tags=["agents"],
     dependencies=[Depends(require_authenticated), Depends(enforce_rate_limit)],
 )
+
+_logger = get_logger("backend.api.agents")
 
 _ERRORS = {
     401: {"description": "认证失败"},
@@ -65,6 +80,51 @@ def _lifecycle(request: Request) -> AgentLifecycleService:
     return request.app.state.services.get("agent_lifecycle_service", AgentLifecycleService)
 
 
+def _loop(request: Request) -> AgentExecutionLoop:
+    return request.app.state.services.get("agent_execution_loop", AgentExecutionLoop)
+
+
+_INSTANCE_START_CONFLICTS = (AgentStateInvalid, VersionConflict)
+
+
+def _run_registry(request: Request) -> AgentInstanceRunRegistry:
+    return request.app.state.services.get("agent_run_registry", AgentInstanceRunRegistry)
+
+
+def _spawn_agent_loop(request: Request, instance_id: str, token: object) -> None:
+    """以受管任务启动执行循环；运行权由注册表持有，结束自动释放。"""
+
+    registry = _run_registry(request)
+    coro = run_loop_safe(_loop(request), instance_id)
+    try:
+        manager = request.app.state.services.get("background_tasks", BackgroundTaskManager)
+        registry.run(
+            instance_id=instance_id,
+            token=token,
+            coro=coro,
+            task_manager=manager,
+        )
+    except Exception as exc:
+        coro.close()
+        # 启动失败后 Instance 可能短暂停留在 RUNNING；由后续 START 或 recovery 收敛。
+        _logger.error(
+            "AGENT_LOOP_SPAWN_FAILED instance_id=%s source=api error_type=%s error=%s",
+            instance_id,
+            type(exc).__name__,
+            str(exc)[:256],
+        )
+        raise AgentLoopSpawnFailed(
+            "Agent 执行循环启动失败，请稍后重试",
+            details={"instance_id": instance_id, "reason": "AGENT_LOOP_SPAWN_FAILED"},
+        ) from exc
+
+
+def _release_claim(registry: AgentInstanceRunRegistry, instance_id: str, token: object) -> None:
+    """仅释放本请求持有的 token；已移交 Registry 的任务由其 finally 释放。"""
+
+    registry.release(instance_id, token)
+
+
 def _executions(request: Request) -> AgentExecutionService:
     return request.app.state.services.get("agent_execution_service", AgentExecutionService)
 
@@ -87,6 +147,21 @@ def _observability(request: Request) -> AgentObservabilityService:
 
 def _tasks(request: Request) -> TaskService:
     return request.app.state.services.get("task_service", TaskService)
+
+
+def _generic_agent(request: Request) -> GenericAgentService:
+    return request.app.state.services.get("generic_agent_service", GenericAgentService)
+
+
+def _permission_payload(definition: DefinitionView) -> dict[str, Any]:
+    return {
+        "permission_ceiling": definition.permission_ceiling,
+        "options": ["R2", "R3"],
+        "labels": {
+            "R2": "只读写文件（写文件需审批）",
+            "R3": "允许执行白名单命令（需审批）",
+        },
+    }
 
 
 async def _authorize_scope(request: Request, project_id: str | None, action: str) -> None:
@@ -254,6 +329,37 @@ def _format_plan(view: PlanView) -> dict[str, Any]:
 
 
 # ---- Definition ----
+
+
+@router.get(
+    "/agents/builtin/permission",
+    summary="读取内置 Agent 权限上限",
+    description="返回内置通用 Agent 当前的权限上限（R2 只读写文件，R3 允许执行命令）。",
+    responses=_ERRORS,
+)
+async def get_builtin_permission(
+    request: Request,
+    project_id: str = Query(pattern=PROJECT_ID_PATTERN),
+) -> dict[str, Any]:
+    await _authorize_scope(request, project_id, ACTION_E6_AGENT_MANAGE)
+    definition = await _generic_agent(request).ensure()
+    return _permission_payload(definition)
+
+
+@router.put(
+    "/agents/builtin/permission",
+    summary="修改内置 Agent 权限上限",
+    description="在 R2（只读写文件）与 R3（允许执行白名单命令）之间切换，立即生效并持久化。",
+    responses=_ERRORS,
+)
+async def set_builtin_permission(
+    payload: BuiltinAgentPermissionRequest,
+    request: Request,
+    project_id: str = Query(pattern=PROJECT_ID_PATTERN),
+) -> dict[str, Any]:
+    await _authorize_scope(request, project_id, ACTION_E6_AGENT_MANAGE)
+    definition = await _generic_agent(request).set_permission_ceiling(payload.permission_ceiling)
+    return _permission_payload(definition)
 
 
 @router.get(
@@ -454,12 +560,37 @@ async def create_agent_instance(payload: AgentInstanceCreateRequest, request: Re
 )
 async def start_agent_instance(instance_id: str, request: Request) -> dict:
     view = await _authorized_instance(request, instance_id, ACTION_E6_AGENT_MANAGE)
+    registry = _run_registry(request)
+    token = registry.try_claim(instance_id)
+    if token is None:
+        # 已有执行循环：幂等返回当前状态，不重复创建。
+        return _format_instance(view)
+
     lifecycle = _lifecycle(request)
-    if view.status == "CREATED":
-        view = await lifecycle.initialize(instance_id)
-    if view.status == "READY":
-        view = await lifecycle.start(instance_id)
-    return _format_instance(view)
+    handed_off = False
+    try:
+        try:
+            if view.status == "CREATED":
+                view = await lifecycle.initialize(instance_id)
+            if view.status == "READY":
+                view = await lifecycle.start(instance_id)
+        except _INSTANCE_START_CONFLICTS:
+            current = await _instances(request).get(instance_id)
+            if current.status != "RUNNING":
+                raise
+            # 并发路径（如 Worker）已完成 RUNNING 迁移：由本请求接管执行。
+            view = current
+
+        if view.status != "RUNNING":
+            return _format_instance(view)
+
+        _spawn_agent_loop(request, instance_id, token)
+        handed_off = True
+        return _format_instance(view)
+    finally:
+        # 未成功移交 Registry 的任务，由本请求释放自己的 token（按 token 校验）。
+        if not handed_off:
+            _release_claim(registry, instance_id, token)
 
 
 @router.post(
@@ -489,13 +620,45 @@ async def resume_agent_instance(
     request: Request,
     payload: AgentResumeRequest | None = None,
 ) -> dict:
-    await _authorized_instance(request, instance_id, ACTION_E6_AGENT_MANAGE)
-    view = await _control(request).resume(
-        instance_id,
-        approval_id=payload.approval_id if payload else None,
-        actor=request.state.principal.client_id,
-    )
-    return _format_instance(view)
+    view = await _authorized_instance(request, instance_id, ACTION_E6_AGENT_MANAGE)
+    registry = _run_registry(request)
+    token = registry.try_claim(instance_id)
+    if token is None and view.status == "PAUSED":
+        # 暂停时上一轮循环可能尚未退出：限时取消后重试，不得在旧循环仍活跃时启动新循环。
+        await registry.cancel(instance_id)
+        token = registry.try_claim(instance_id)
+    if token is None:
+        if view.status == "PAUSED":
+            raise AgentStateInvalid(
+                "上一轮执行尚未结束，请稍后重试",
+                details={"instance_id": instance_id, "reason": "AGENT_INSTANCE_BUSY"},
+            )
+        # 已有执行循环：幂等返回当前状态，不重复创建。
+        return _format_instance(view)
+
+    handed_off = False
+    try:
+        try:
+            view = await _control(request).resume(
+                instance_id,
+                approval_id=payload.approval_id if payload else None,
+                actor=request.state.principal.client_id,
+            )
+        except _INSTANCE_START_CONFLICTS:
+            current = await _instances(request).get(instance_id)
+            if current.status != "RUNNING":
+                raise
+            view = current
+
+        if view.status != "RUNNING":
+            return _format_instance(view)
+
+        _spawn_agent_loop(request, instance_id, token)
+        handed_off = True
+        return _format_instance(view)
+    finally:
+        if not handed_off:
+            _release_claim(registry, instance_id, token)
 
 
 @router.post(

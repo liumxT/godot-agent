@@ -13,30 +13,37 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from core.errors import AppError
 from infrastructure.database.service import DatabaseService
 from modules.agent_runtime.checkpoint import CheckpointService
 from modules.agent_runtime.events import AgentEventService
-from modules.agent_runtime.execution import AgentExecutionService
+from modules.agent_runtime.execution import AgentExecutionService, ExecutionView
 from modules.agent_runtime.instance import AgentInstanceService, InstanceView
 from modules.agent_runtime.lifecycle import AgentLifecycleService
 from modules.agent_runtime.models import (
     EVENT_RECOVERY_COMPLETED,
     EVENT_RECOVERY_STARTED,
+    EXECUTION_COMPLETED,
+    EXECUTION_FAILED,
     EXECUTION_PAUSED,
     EXECUTION_RUNNING,
+    EXECUTION_STOPPED,
     EXECUTION_UNKNOWN,
     EXECUTION_WAITING_APPROVAL,
     EXECUTION_WAITING_INPUT,
+    INSTANCE_COMPLETED,
     INSTANCE_CREATED,
+    INSTANCE_FAILED,
     INSTANCE_INITIALIZING,
     INSTANCE_PAUSED,
     INSTANCE_PAUSING,
     INSTANCE_READY,
     INSTANCE_RESUMING,
     INSTANCE_RUNNING,
+    INSTANCE_STOPPED,
     INSTANCE_STOPPING,
     INSTANCE_TERMINAL_STATUSES,
     INSTANCE_UNKNOWN,
@@ -50,6 +57,7 @@ __all__ = [
     "RECOVERY_PAUSED",
     "RECOVERY_SKIPPED",
     "RECOVERY_STOPPED",
+    "RECOVERY_TERMINAL",
     "RECOVERY_UNKNOWN",
     "RecoveryCoordinator",
     "RecoveryResult",
@@ -59,6 +67,7 @@ RECOVERY_SKIPPED = "SKIPPED"
 RECOVERY_PAUSED = "PAUSED"
 RECOVERY_UNKNOWN = "UNKNOWN"
 RECOVERY_STOPPED = "STOPPED"
+RECOVERY_TERMINAL = "TERMINAL"
 
 _ACTIVE_STATUSES = frozenset(
     {
@@ -78,6 +87,13 @@ _EXECUTION_RESUMABLE = frozenset(
         EXECUTION_UNKNOWN,
     }
 )
+# Execution 已终结但 Instance 未收尾（崩溃窗口）：以 Execution 结果为准收敛。
+_EXECUTION_TERMINAL = frozenset({EXECUTION_COMPLETED, EXECUTION_FAILED, EXECUTION_STOPPED})
+_EXECUTION_TO_INSTANCE_TERMINAL = {
+    EXECUTION_COMPLETED: INSTANCE_COMPLETED,
+    EXECUTION_FAILED: INSTANCE_FAILED,
+    EXECUTION_STOPPED: INSTANCE_STOPPED,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,16 +156,19 @@ class RecoveryCoordinator:
             )
         if instance.status in {INSTANCE_CREATED, INSTANCE_READY}:
             return self._skip(instance, "AWAIT_SCHEDULER")
-        if instance.status == INSTANCE_PAUSED:
-            return self._skip(instance, "PAUSED")
         if instance.status == INSTANCE_STOPPING:
             return await self._finish_stopping(instance)
         if instance.status == INSTANCE_INITIALIZING:
             return await self._mark_unknown(instance, ("INITIALIZATION_INCOMPLETE",))
+
+        execution = await self._executions.latest_for_instance(instance_id)
+        if execution is not None and execution.status in _EXECUTION_TERMINAL:
+            return await self._finish_from_execution(instance, execution)
+        if instance.status == INSTANCE_PAUSED:
+            return self._skip(instance, "PAUSED")
         if instance.status not in _ACTIVE_STATUSES:
             return self._skip(instance, "NO_ACTION")
 
-        execution = await self._executions.latest_for_instance(instance_id)
         checkpoint = await self._checkpoints.latest(instance_id)
         reasons: list[str] = []
         if checkpoint is None:
@@ -182,10 +201,20 @@ class RecoveryCoordinator:
             return await self._mark_unknown(instance, tuple(dict.fromkeys(reasons)))
 
         assert checkpoint is not None and execution is not None
+        # 等待审批/补充输入时，待执行动作只记录在 Checkpoint 里；恢复必须原样保留，
+        # 否则会丢失审批绑定，后续 Resume 会绕过 APPROVAL_REQUIRED 校验。
+        pending = checkpoint.state.get("pending_action")
+        pending_action = (
+            dict(pending)
+            if instance.status in {INSTANCE_WAITING_APPROVAL, INSTANCE_WAITING_INPUT}
+            and isinstance(pending, Mapping)
+            else None
+        )
         await self._checkpoints.create(
             instance_id=instance_id,
             execution_id=execution.execution_id,
             trigger="RECOVERY",
+            pending_action=pending_action,
         )
         if execution.status in _EXECUTION_RESUMABLE:
             try:
@@ -246,6 +275,39 @@ class RecoveryCoordinator:
             status=marked.status,
             decision=RECOVERY_UNKNOWN,
             reasons=reasons,
+        )
+
+    async def _finish_from_execution(
+        self, instance: InstanceView, execution: ExecutionView
+    ) -> RecoveryResult:
+        """Execution 已终结、Instance 未收尾：按 Execution 结果收敛，不新建 Checkpoint。"""
+        await self._events.append(
+            instance.instance_id,
+            EVENT_RECOVERY_STARTED,
+            payload={
+                "reason": "EXECUTION_TERMINAL",
+                "execution_status": execution.status,
+            },
+            execution_id=execution.execution_id,
+        )
+        target = _EXECUTION_TO_INSTANCE_TERMINAL[execution.status]
+        try:
+            finished: InstanceView = await self._lifecycle.transition(
+                instance.instance_id, target, reason="RECOVERED_EXECUTION_TERMINAL"
+            )
+        except AppError:
+            finished = await self._instances.get(instance.instance_id)
+        await self._events.append(
+            instance.instance_id,
+            EVENT_RECOVERY_COMPLETED,
+            payload={"decision": RECOVERY_TERMINAL, "execution_status": execution.status},
+            execution_id=execution.execution_id,
+        )
+        return RecoveryResult(
+            instance_id=instance.instance_id,
+            previous_status=instance.status,
+            status=finished.status,
+            decision=RECOVERY_TERMINAL,
         )
 
     async def _finish_stopping(self, instance: InstanceView) -> RecoveryResult:

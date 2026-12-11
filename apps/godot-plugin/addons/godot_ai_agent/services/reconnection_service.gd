@@ -46,6 +46,7 @@ var _await_snapshot := false
 var _await_since := false
 var _snapshot_required := false
 var _snapshot_from_capture := false
+var _snapshot_submit_request_id := ""
 var _recovery_deadline_ms := -1
 var _recovery_timeout_ms := int(DEFAULT_RECOVERY_TIMEOUT_SECONDS * 1000.0)
 var _last_error := ""
@@ -176,6 +177,7 @@ func _bind_session() -> void:
 
 func _unbind_session() -> void:
 	_unbind_responses()
+	_unbind_catch_up()
 	if _session == null:
 		return
 	if _session.is_connected("connection_changed", _on_connection_changed):
@@ -199,6 +201,7 @@ func _on_lost() -> void:
 	_resuming = bool(_session.call("has_resume_token"))
 	_await_snapshot = false
 	_await_since = false
+	_snapshot_submit_request_id = ""
 	_recovery_deadline_ms = -1
 	_schedule_next()
 
@@ -249,6 +252,7 @@ func _begin_recovery() -> void:
 	_set_reconnect_state(STATE_RECOVERING)
 	_snapshot_required = false
 	_snapshot_from_capture = false
+	_snapshot_submit_request_id = ""
 	_recovery_deadline_ms = _elapsed_ms + _recovery_timeout_ms
 	_await_snapshot = false
 	_await_since = false
@@ -258,6 +262,7 @@ func _begin_recovery() -> void:
 	if _event_sync != null:
 		_await_since = not str(_event_sync.call("request_since")).is_empty()
 	_bind_responses()
+	_bind_catch_up()
 	if not _await_snapshot and not _await_since:
 		# 没有任何可验证的恢复事实，不能宣称 READY。
 		_finish_recovery(false, "RECOVERY_UNAVAILABLE")
@@ -268,6 +273,31 @@ func _bind_responses() -> void:
 		return
 	if not _session.is_connected("response_received", _on_response):
 		_session.connect("response_received", _on_response)
+
+
+func _bind_catch_up() -> void:
+	if not _waits_for_catch_up():
+		return
+	if not _event_sync.is_connected("catch_up_completed", _on_catch_up_completed):
+		_event_sync.connect("catch_up_completed", _on_catch_up_completed)
+
+
+func _unbind_catch_up() -> void:
+	if not _waits_for_catch_up():
+		return
+	if _event_sync.is_connected("catch_up_completed", _on_catch_up_completed):
+		_event_sync.disconnect("catch_up_completed", _on_catch_up_completed)
+
+
+func _waits_for_catch_up() -> bool:
+	return _event_sync != null and _event_sync.has_signal("catch_up_completed")
+
+
+func _on_catch_up_completed(_last_sequence: int) -> void:
+	if _reconnect_state != STATE_RECOVERING:
+		return
+	_await_since = false
+	_check_recovery()
 
 
 func _unbind_responses() -> void:
@@ -290,19 +320,34 @@ func _on_response(action: String, response: Dictionary) -> void:
 
 
 func _handle_snapshot_response(response: Dictionary) -> void:
+	if _snapshot_submit_request_id != "":
+		# 补采提交后必须用 request_id 匹配到本次提交的响应，才允许推进恢复。
+		if str(response.get("request_id", "")) != _snapshot_submit_request_id:
+			return
+		_snapshot_submit_request_id = ""
+		if not bool(response.get("success", false)):
+			_finish_recovery(false, _response_error_code(response))
+			return
+		_await_snapshot = false
+		_check_recovery()
+		return
 	if bool(response.get("success", false)):
 		_await_snapshot = false
 		_check_recovery()
 		return
 	var code := _response_error_code(response)
 	if code == "SNAPSHOT_UNAVAILABLE":
-		# 无基准快照：重新采集并提交，符合“强制全量快照”分支。
-		_await_snapshot = false
+		# 无基准快照：重新采集并提交；提交后保持等待，直到提交成功响应到达。
 		_snapshot_from_capture = true
-		if _snapshot != null and str(_snapshot.call("submit")).is_empty():
+		if _snapshot == null:
 			_finish_recovery(false, code)
 			return
-		_check_recovery()
+		var submit_id := str(_snapshot.call("submit"))
+		if submit_id.is_empty():
+			_finish_recovery(false, code)
+			return
+		_snapshot_submit_request_id = submit_id
+		_await_snapshot = true
 		return
 	_finish_recovery(false, code)
 
@@ -320,7 +365,10 @@ func _handle_since_response(response: Dictionary) -> void:
 		_await_snapshot = true
 		if _snapshot != null and str(_snapshot.call("request_latest")).is_empty():
 			_await_snapshot = false
-	_await_since = false
+		_await_since = false
+	else:
+		# 存在 catch_up_completed 时，只有事件真正追平（最终页完成）才解除等待。
+		_await_since = _waits_for_catch_up()
 	_check_recovery()
 
 
@@ -338,8 +386,10 @@ func _check_recovery() -> void:
 func _finish_recovery(ok: bool, detail: String) -> void:
 	_await_snapshot = false
 	_await_since = false
+	_snapshot_submit_request_id = ""
 	_recovery_deadline_ms = -1
 	_unbind_responses()
+	_unbind_catch_up()
 	_last_detail = detail
 	if ok:
 		_last_error = ""

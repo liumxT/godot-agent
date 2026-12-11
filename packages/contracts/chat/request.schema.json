@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.godot-ai.local/chat/request.schema.json",
+  "title": "Chat Request",
+  "description": "对话相关请求体：新建会话、发送消息、审批决定。三种请求通过必填字段区分，结构互斥。",
+  "$defs": {
+    "createSession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_id"],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+        },
+        "title": {
+          "type": ["string", "null"],
+          "maxLength": 200
+        },
+        "model": {
+          "type": ["string", "null"],
+          "maxLength": 128
+        },
+        "retention_days": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 90
+        }
+      }
+    },
+    "sendMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content"],
+      "properties": {
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000
+        },
+        "client_message_id": {
+          "type": ["string", "null"],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+        },
+        "referenced_files": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "pattern": "^(res|user)://.+$"
+          }
+        },
+        "model": {
+          "type": ["string", "null"],
+          "maxLength": 128
+        },
+        "budget": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["max_tokens", "max_cost"],
+          "properties": {
+            "max_tokens": {
+              "type": ["integer", "null"],
+              "minimum": 1
+            },
+            "max_cost": {
+              "type": ["number", "null"],
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "approvalDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approval_id", "decision"],
+      "properties": {
+        "approval_id": {
+          "type": "string",
+          "pattern": "^apr_[a-z0-9]{12}$"
+        },
+        "decision": {
+          "enum": ["allow_once", "allow_session", "deny"]
+        },
+        "reason": {
+          "type": ["string", "null"],
+          "maxLength": 1000
+        }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/createSession" },
+    { "$ref": "#/$defs/sendMessage" },
+    { "$ref": "#/$defs/approvalDecision" }
+  ]
+}

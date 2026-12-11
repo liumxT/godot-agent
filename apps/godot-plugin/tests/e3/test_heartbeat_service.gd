@@ -140,3 +140,19 @@ func test_other_responses_are_ignored() -> void:
 	assert_eq(str(service.status()["health"]), "HEALTHY")
 	assert_eq(int(service.status()["missed"]), 0)
 	service.stop("test")
+
+
+## T09-UT-004：多次重发不得重置等待起点；默认 interval<timeout 时仍能触发 LOST。
+func test_pending_tracks_earliest_unanswered() -> void:
+	var service = _make_service(10.0, 30.0, 1)
+	var session := FakeSession.new()
+	session.connected = true
+	var losses: Array = []
+	service.connection_lost.connect(func(detail): losses.append(detail))
+	service.attach_session(session)
+	# 每 1 秒 tick：10s 会重发一次心跳，但等待起点应保持最早未响应，30s 后判失联。
+	for _index in 31:
+		service.tick(1.0)
+	assert_eq(losses.size(), 1)
+	assert_eq(str(service.status()["health"]), "LOST")
+	service.stop("test")

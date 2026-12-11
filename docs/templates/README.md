@@ -5,7 +5,7 @@
 | 模板 | 用途 | 归档位置 |
 | --- | --- | --- |
 | [module-design.md](module-design.md) | 模块设计文档 | `docs/02-architecture/` |
-| [phase-implementation.md](phase-implementation.md) | 阶段实施文档 | `完整开发计划细分/`（E0 现状）或 `docs/00-project/` |
+| [phase-implementation.md](phase-implementation.md) | 阶段实施文档 | `docs/00-project/plans/`（第一阶段 E0–E12）或 `docs/00-project/plans/phase-2/`（第二阶段 E13 起） |
 | [api-design.md](api-design.md) | API / 事件设计 | `docs/05-api/` |
 | [data-model.md](data-model.md) | 数据模型与迁移 | `docs/02-architecture/` |
 | [adr.md](adr.md) | 技术决策记录 | `docs/06-decisions/` |

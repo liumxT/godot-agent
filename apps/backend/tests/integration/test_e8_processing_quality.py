@@ -516,3 +516,37 @@ async def test_quality_reviews_are_isolated_per_version(tmp_path: Path) -> None:
         assert len(first_reviews) == 1
         assert len(second_reviews) == 1
         assert first_reviews[0].review_id != second_reviews[0].review_id
+
+
+@pytest.mark.asyncio
+async def test_machine_review_with_only_skipped_checks_is_not_passed(
+    tmp_path: Path,
+) -> None:
+    async with _running(tmp_path) as app:
+        project = await _project(app, tmp_path)
+        assets = app.state.services.get("asset_service", AssetService)
+        asset = await assets.create(
+            project_id=project.project_id,
+            name="ui_font",
+            category="RESOURCE",
+            asset_type="FONT",
+        )
+        version = await _seed_version(
+            app,
+            project.project_id,
+            asset.asset_id,
+            filename="ui_font.tres",
+            data=b"[gd_resource]\n",
+            source_type=SOURCE_USER_UPLOADED,
+            mime_type="text/plain",
+        )
+
+        review = await _quality(app).run_machine_review(
+            project.project_id, asset.asset_id, version.version_id
+        )
+
+        summary = review.machine_result["summary"]
+        # 全部检查被跳过时没有通过证据，不能判 MACHINE_PASSED。
+        assert summary["passed"] == 0
+        assert summary["skipped"] == summary["total"] > 0
+        assert review.review_status == QUALITY_MACHINE_FAILED

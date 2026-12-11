@@ -10,6 +10,7 @@ import pytest
 
 from bootstrap.application import create_app
 from config.settings import load_settings
+from core.errors import VerificationResultInvalid
 from modules.project_registry.service import ProjectRegistryService
 from modules.verification.service import VerificationService
 
@@ -104,3 +105,46 @@ async def test_evidence_without_context_or_file_is_reported(tmp_path: Path) -> N
         assert any("project_revision" in item for item in problems)
         assert any("runtime_instance_id" in item for item in problems)
         assert any("不存在" in item for item in problems)
+
+
+@pytest.mark.asyncio
+async def test_passed_result_requires_real_run_or_file_evidence(tmp_path: Path) -> None:
+    """TR-7.1：无真实 Run 且无可核验文件证据的 PASSED 自报必须被拒绝。"""
+
+    async with _running(tmp_path) as app:
+        service = _service(app)
+        project_id = await _project(app, tmp_path)
+        campaign = await service.create_campaign(project_id=project_id, campaign_type="TASK")
+
+        fake = await service.record_evidence(
+            project_id=project_id,
+            evidence_type="LOG",
+            source_type="GODOT_RUNTIME",
+            source_reference="runtime://self-reported/no-run",
+            content_hash="c" * 64,
+            metadata={},
+        )
+        with pytest.raises(VerificationResultInvalid):
+            await service.record_result(
+                campaign_id=campaign.campaign_id,
+                result_status="PASSED",
+                evidence_ids=(fake.evidence_id,),
+            )
+
+        real_log = tmp_path / "run.log"
+        real_log.write_bytes(b"[RUN] ok")
+        digest = hashlib.sha256(real_log.read_bytes()).hexdigest()
+        file_evidence = await service.record_evidence(
+            project_id=project_id,
+            evidence_type="LOG",
+            source_type="GODOT_RUNTIME",
+            source_reference=f"file:///{real_log.as_posix()}",
+            content_hash=digest,
+            metadata={},
+        )
+        result = await service.record_result(
+            campaign_id=campaign.campaign_id,
+            result_status="PASSED",
+            evidence_ids=(file_evidence.evidence_id,),
+        )
+        assert result.result_status == "PASSED"

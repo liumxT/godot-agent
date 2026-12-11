@@ -25,6 +25,7 @@ from infrastructure.security.bootstrap import BootstrapTokenStore
 from modules.demo_game.service import DemoGameService
 from modules.demo_game.specification import REQUIREMENTS, SCENARIOS
 from modules.project_registry.service import ProjectRegistryService
+from modules.task.service import TaskService
 
 
 @asynccontextmanager
@@ -141,6 +142,19 @@ async def test_acceptance_review_rules(tmp_path: Path) -> None:
         assert summary["spec_status"] == "FROZEN"
         assert summary["latest"]["decision"] == "ACCEPTED_WITH_NOTES"
         assert summary["latest"]["payload"]["spec_status"] == "FROZEN"
+
+        rejected = await service.review(
+            project_id,
+            decision="REJECTED",
+            reviewer="admin",
+            summary="战斗数值不平衡",
+            follow_up_title="修复战斗数值平衡",
+        )
+        assert rejected["decision"] == "REJECTED"
+        task_id = rejected["follow_up_task_id"]
+        task = await app.state.services.get("task_service", TaskService).get(task_id)
+        assert task.title == "修复战斗数值平衡"
+        assert task.project_id == project_id
 
         with pytest.raises(NotFoundError):
             await service.get_spec("prj_missing")

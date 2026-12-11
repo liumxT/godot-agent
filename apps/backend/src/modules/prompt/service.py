@@ -168,6 +168,30 @@ class PromptService:
             view = _view(entity)
         return view
 
+    async def replace_draft(self, prompt_id: str, *, content: str) -> PromptView:
+        """原地更新草稿版本内容，用于随产品升级修复内置 Prompt。
+
+        已激活与已归档版本保持不可变，避免改动运行中的历史版本。
+        """
+        if not content.strip():
+            raise ValidationFailed("Prompt 内容不能为空")
+        now = self._clock()
+        async with self._database.session() as session, transaction(session):
+            repository = PromptDefinitionRepository(session)
+            entity = await self._require(repository, prompt_id)
+            if entity.status != PROMPT_STATUS_DRAFT:
+                raise ValidationFailed(
+                    "只有草稿版本的 Prompt 可以原地更新",
+                    details={"prompt_id": prompt_id, "status": entity.status},
+                )
+            schema = _load_json(entity.variables_schema)
+            _validate_placeholders(content, schema)
+            entity.content = content
+            entity.updated_at = now
+            await session.flush()
+            view = _view(entity)
+        return view
+
     async def activate(self, prompt_id: str) -> PromptView:
         now = self._clock()
         async with self._database.session() as session, transaction(session):

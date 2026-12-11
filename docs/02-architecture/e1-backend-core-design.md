@@ -2,7 +2,7 @@
 
 - **状态：** DRAFT（待评审）
 - **日期：** 2026-11-18
-- **依据：** [E1.md](../../完整开发计划细分/E1.md)、[实施蓝图.md](../../实施蓝图.md)、[ADR-004](../06-decisions/ADR-004-database.md)
+- **依据：** [E1.md](../00-project/plans/E1.md)、[实施蓝图.md](implementation-blueprint.md)、[ADR-004](../06-decisions/ADR-004-database.md)
 - **前置：** E0 已通过验收（[验收报告](../00-project/e0-acceptance-report.md)）
 
 ## 1. 目标与边界

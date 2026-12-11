@@ -5,7 +5,7 @@
 | 阶段 | E1 Backend Core |
 | 验收日期 | 2026-11-18 |
 | 参与人 | 项目负责人、技术负责人（单人开发 + AI 辅助） |
-| 依据 | [完整开发计划细分/E1.md](../../完整开发计划细分/E1.md)、[设计文档](../02-architecture/e1-backend-core-design.md) |
+| 依据 | [E1.md](plans/E1.md)、[设计文档](../02-architecture/e1-backend-core-design.md) |
 | 结论 | **通过** |
 
 ## 1. 阶段目标核对

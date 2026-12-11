@@ -50,7 +50,6 @@ from app.schemas.verification import (
     TestCaseCreateRequest,
     TestLinkCreateRequest,
 )
-from core.errors import NotFoundError
 from core.security.principal import (
     ACTION_E9_PHASE_REVIEW_DECIDE,
     ACTION_E9_PHASE_REVIEW_READ,
@@ -784,11 +783,10 @@ async def update_runtime_environment(
     await authorize_project_action(request, project_id, ACTION_E9_VERIFICATION_RUN)
     view = await _service(request).update_runtime_environment(
         environment_id,
+        project_id=project_id,
         status=payload.status,
         runtime_instance_id=payload.runtime_instance_id,
     )
-    if view.project_id != project_id:
-        raise NotFoundError("运行时环境不属于该项目", details={"environment_id": environment_id})
     return asdict(view)
 
 
@@ -1308,8 +1306,9 @@ async def submit_verification_phase_review(
 ) -> dict:
     view = await _service(request).get_phase_review(review_id)
     await authorize_project_action(request, view.project_id, ACTION_E9_PHASE_REVIEW_SUBMIT)
+    # 审计身份必须取自已认证 principal，不能信任请求体自报的提交人。
     submitted = await _service(request).submit_phase_review(
-        review_id, submitted_by=payload.submitted_by
+        review_id, submitted_by=request.state.principal.client_id
     )
     return asdict(submitted)
 
@@ -1327,10 +1326,11 @@ async def decide_phase_review(
 ) -> dict:
     view = await _service(request).get_phase_review(review_id)
     await authorize_project_action(request, view.project_id, ACTION_E9_PHASE_REVIEW_DECIDE)
+    # 审计身份取自已认证 principal，忽略请求体 actor_id，避免伪造决策人。
     decided = await _service(request).decide_phase_review(
         review_id,
         decision=payload.decision,
-        actor_id=payload.actor_id,
+        actor_id=request.state.principal.client_id,
         comment=payload.comment,
     )
     return asdict(decided)

@@ -3,7 +3,7 @@
 - **状态：** Accepted
 - **决策日期：** 2026-11-17
 - **决策人：** 项目负责人
-- **相关文档：** [ADR-002](ADR-002-backend-framework.md)、[E0-T05](../../完整开发计划细分/E0.md)、[实施蓝图 §8](../../实施蓝图.md)、[错误码规范](../03-development/errors.md)
+- **相关文档：** [ADR-002](ADR-002-backend-framework.md)、[E0-T05](../00-project/plans/E0.md)、[实施蓝图 §8](../02-architecture/implementation-blueprint.md)、[错误码规范](../03-development/errors.md)
 
 ## 1. 背景与问题
 

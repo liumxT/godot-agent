@@ -9,6 +9,7 @@ extends "res://addons/godot_ai_agent/core/service.gd"
 ## 未实现或无法可靠观测的工具返回 TOOL_UNSUPPORTED，不得伪造成功。
 
 const SESSION_SERVICE_NAME := "editor_session_service"
+const RECONNECTION_SERVICE_NAME := "reconnection_service"
 
 const ACTION_COMMAND_EXECUTE := "editor.command.execute"
 const PHASE_EXECUTE := "EXECUTE"
@@ -46,6 +47,7 @@ const READ_ONLY_PREFIXES := [
 ]
 
 var _session: Object = null
+var _reconnection: Object = null
 
 
 func _initialize() -> bool:
@@ -65,15 +67,17 @@ func _stop(_reason: String) -> void:
 
 func _dispose() -> void:
 	_session = null
+	_reconnection = null
 
 
 func _attach_from_registry() -> void:
-	if _session != null:
-		return
 	var registry: Variant = context.get_config("service_registry", null)
 	if registry == null:
 		return
-	_session = registry.call("get_service", SESSION_SERVICE_NAME)
+	if _session == null:
+		_session = registry.call("get_service", SESSION_SERVICE_NAME)
+	if _reconnection == null:
+		_reconnection = registry.call("get_service", RECONNECTION_SERVICE_NAME)
 
 
 func _bind_session() -> void:
@@ -106,6 +110,15 @@ func _on_command_request(frame: Dictionary) -> void:
 			"evidence_refs": [],
 		})
 		return
+	if not _is_read_only(tool_name) and _is_recovery_paused():
+		# 恢复链路未恢复到 READY 前，写工具必须暂停，避免在不确定状态下写项目。
+		_respond(request_id, {
+			"status": STATUS_UNKNOWN,
+			"output": null,
+			"checks": [{"name": "recovery_paused", "passed": null, "detail": "恢复未完成，写工具暂停"}],
+			"evidence_refs": [],
+		})
+		return
 	var result: Dictionary = _dispatch(tool_name, arguments, phase)
 	if result.has("error"):
 		var error: Dictionary = result["error"]
@@ -121,9 +134,10 @@ func _respond(request_id: String, data: Dictionary) -> void:
 
 func _respond_error(request_id: String, code: String, message: String) -> void:
 	if _session != null and _session.has_method("send_response"):
-		_session.call(
-			"send_response", request_id, false, {}, _error(code, message)
-		)
+		# 响应帧的 error 字段应是错误对象本身，不能把 {"error": {...}} 再包一层，
+		# 否则契约校验（需要 code/message）会失败、命令结果无法送达 Backend。
+		var envelope: Dictionary = _error(code, message)
+		_session.call("send_response", request_id, false, {}, envelope["error"])
 
 
 func _dispatch(tool_name: String, arguments: Dictionary, phase: String) -> Dictionary:
@@ -708,32 +722,64 @@ func _tilemap_set_cells(arguments: Dictionary) -> Dictionary:
 	if root == null:
 		return _error(ERROR_SCENE_UNAVAILABLE, "没有打开的场景")
 	var node := _find_node(root, str(arguments.get("node_path", "")))
-	var cells: Array = arguments.get("cells", []) if typeof(arguments.get("cells")) == TYPE_ARRAY else []
 	if node == null:
 		return _error(ERROR_NODE_NOT_FOUND, "节点不存在")
+	var result := _apply_tilemap_cells(node, arguments)
+	if result.has("error"):
+		return result
+	result["output"]["saved"] = _save_scene()
+	result["output"]["node_path"] = str(root.get_path_to(node))
+	return result
+
+
+## 校验并写入 TileMap 单元；checks 由写入后回读的真实单元生成，不伪造成功。
+func _apply_tilemap_cells(node: Node, arguments: Dictionary) -> Dictionary:
+	if not node.has_method("set_cell") or not node.has_method("get_cell_source_id"):
+		return _error(ERROR_UNSUPPORTED, "当前节点不支持写入 TileMap 单元")
+	var cells: Array = arguments.get("cells", []) if typeof(arguments.get("cells")) == TYPE_ARRAY else []
 	if cells.is_empty():
 		return _error(ERROR_ARGUMENT_INVALID, "缺少 cells")
-	var layer := int(arguments.get("layer", 0))
+	# 先完整校验，避免写入一半后才发现非法参数。
+	var parsed: Array = []
 	for item in cells:
 		if typeof(item) != TYPE_DICTIONARY:
 			return _error(ERROR_ARGUMENT_INVALID, "cells 项必须是对象")
 		var coords_value: Array = item.get("coords", [])
 		if coords_value.size() < 2:
 			return _error(ERROR_ARGUMENT_INVALID, "cells[].coords 必须是 [x, y]")
-		var coords := Vector2i(int(coords_value[0]), int(coords_value[1]))
-		var source_id := int(item.get("source_id", -1))
-		var atlas: Array = item.get("atlas_coords", [0, 0])
-		var atlas_coords := Vector2i(int(atlas[0]), int(atlas[1]))
-		if node.has_method("set_cell"):
-			if node is TileMapLayer:
-				node.set_cell(coords, source_id, atlas_coords)
-			else:
-				node.set_cell(layer, coords, source_id, atlas_coords)
-	var saved := _save_scene()
-	return _ok(
-		{"node_path": str(root.get_path_to(node)), "written": cells.size(), "saved": saved},
-		[{"name": "cells_written", "passed": true}],
-	)
+		var atlas: Array = (
+			item.get("atlas_coords", [0, 0])
+			if typeof(item.get("atlas_coords")) == TYPE_ARRAY
+			else [0, 0]
+		)
+		if atlas.size() < 2:
+			return _error(ERROR_ARGUMENT_INVALID, "cells[].atlas_coords 必须是 [x, y]")
+		parsed.append({
+			"coords": Vector2i(int(coords_value[0]), int(coords_value[1])),
+			"source_id": int(item.get("source_id", -1)),
+			"atlas_coords": Vector2i(int(atlas[0]), int(atlas[1])),
+		})
+	var layer := int(arguments.get("layer", 0))
+	var is_layer := node is TileMapLayer
+	for entry in parsed:
+		if is_layer:
+			node.set_cell(entry["coords"], entry["source_id"], entry["atlas_coords"])
+		else:
+			node.set_cell(layer, entry["coords"], entry["source_id"], entry["atlas_coords"])
+	var checks: Array = []
+	for entry in parsed:
+		var coords: Vector2i = entry["coords"]
+		var actual := -1
+		if is_layer:
+			actual = int(node.get_cell_source_id(coords))
+		else:
+			actual = int(node.get_cell_source_id(layer, coords))
+		checks.append({
+			"name": "cell_%d_%d" % [coords.x, coords.y],
+			"passed": actual == int(entry["source_id"]),
+			"detail": "actual=%d" % actual,
+		})
+	return _ok({"written": parsed.size()}, checks)
 
 
 # --- Runtime / 刷新 ---
@@ -770,7 +816,49 @@ func _editor_refresh(arguments: Dictionary) -> Dictionary:
 			filesystem.update_file(str(path))
 	if filesystem != null:
 		filesystem.scan()
+	_reload_open_scripts(paths)
 	return _ok({"rescanned": true, "paths": paths.size()})
+
+
+## Agent 直接写磁盘后，把脚本编辑器里已打开的对应脚本缓冲区同步为新内容，
+## 避免编辑器弹「文件在磁盘上更新，是否重新加载」而需要用户手动确认。
+func _reload_open_scripts(paths: Array) -> void:
+	if paths.is_empty() or not EditorInterface.has_method("get_script_editor"):
+		return
+	var script_editor: Variant = EditorInterface.call("get_script_editor")
+	if script_editor == null or not script_editor.has_method("get_open_script_editors"):
+		return
+	for edited in script_editor.call("get_open_script_editors"):
+		if edited == null or not edited.has_method("get_edited_script"):
+			continue
+		var script: Variant = edited.call("get_edited_script")
+		if script == null:
+			continue
+		var script_path := str(script.get("resource_path"))
+		if script_path.is_empty() or not paths.has(script_path):
+			continue
+		var content := FileAccess.get_file_as_string(script_path)
+		if content.is_empty() and not FileAccess.file_exists(script_path):
+			continue
+		if edited.has_method("get_base_editor"):
+			var base: Variant = edited.call("get_base_editor")
+			if (
+				base is TextEdit
+				and base.text != content
+				and base.get_version() == base.get_saved_version()
+			):
+				var caret_line: int = base.get_caret_line()
+				var caret_column: int = base.get_caret_column()
+				var scroll_vertical: int = base.get_scroll_vertical()
+				base.text = content
+				base.tag_saved_version()
+				var line_count: int = base.get_line_count()
+				base.set_caret_line(mini(caret_line, maxi(line_count - 1, 0)))
+				base.set_caret_column(
+					mini(caret_column, base.get_line(base.get_caret_line()).length())
+				)
+				base.set_scroll_vertical(scroll_vertical)
+		ResourceLoader.load(script_path, "", ResourceLoader.CACHE_MODE_REPLACE)
 
 
 # --- 资产导入（E8-T11） ---
@@ -996,6 +1084,12 @@ func _is_read_only(tool_name: String) -> bool:
 		if tool_name.begins_with(prefix):
 			return true
 	return false
+
+
+func _is_recovery_paused() -> bool:
+	if _reconnection == null or not _reconnection.has_method("is_protected_paused"):
+		return false
+	return bool(_reconnection.call("is_protected_paused"))
 
 
 func _ok(output: Dictionary, checks: Array = [], evidence: Array = []) -> Dictionary:

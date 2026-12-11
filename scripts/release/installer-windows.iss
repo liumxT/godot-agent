@@ -17,6 +17,7 @@
 
 ; 相对路径基于本脚本所在目录（scripts/release）
 #define RepoRoot "..\.."
+; 后端为 onefile 布局（godot_ai_backend.spec 强制 onefile），扁平 exe 与组装脚本一致
 #define BackendDist RepoRoot + "\artifacts\dist-e12"
 #define PluginSrc RepoRoot + "\apps\godot-plugin\addons\godot_ai_agent"
 #define DocsSrc RepoRoot + "\docs"
@@ -44,34 +45,151 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DisableWelcomePage=no
 
 [Languages]
+; 中文为默认语言（首个语言），英文保留供切换
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+chinesesimplified.DesktopIcon=创建桌面快捷方式(&D)
+english.DesktopIcon=Create a &desktop shortcut
+chinesesimplified.AdditionalShortcuts=附加快捷方式：
+english.AdditionalShortcuts=Additional shortcuts:
+chinesesimplified.BackendShortcut=启动 Godot AI Agent 后端
+english.BackendShortcut=Godot AI Agent Backend
+chinesesimplified.UserGuideShortcut=使用说明
+english.UserGuideShortcut=User Guide
+chinesesimplified.UninstallShortcut=卸载 {#AppName}
+english.UninstallShortcut=Uninstall {#AppName}
+chinesesimplified.LaunchBackend=立即启动后端
+english.LaunchBackend=Launch backend now
+chinesesimplified.ImportPluginShortcut=导入插件到 Godot 项目
+english.ImportPluginShortcut=Import plugin into a Godot project
+
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:AdditionalShortcuts}"; Flags: unchecked
+
+[Code]
+// 安装/卸载前先结束正在运行的后端，避免 exe 被占用导致旧文件无法替换。
+procedure StopBackendProcess();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{cmd}'), '/c taskkill /F /IM godot-ai-backend.exe >NUL 2>&1', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  StopBackendProcess();
+  Result := True;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopBackendProcess();
+  Result := True;
+end;
 
 [Files]
 ; 后端可执行文件（含 E12 产品化模块）
 Source: "{#BackendDist}\{#BackendExe}"; DestDir: "{app}\backend"; Flags: ignoreversion
 ; 启动脚本：自动设置数据目录与数据库连接，开箱即用
 Source: "packaging\Start-Backend.cmd"; DestDir: "{app}"; Flags: ignoreversion
+; 导入插件到 Godot 项目：安装时自动调用，也作为开始菜单入口供以后新项目使用
+Source: "packaging\Import-Plugin.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\scripts\import-plugin.ps1"; DestDir: "{app}\tools"; Flags: ignoreversion
 ; Godot 插件（addons/godot_ai_agent）
 Source: "{#PluginSrc}\*"; DestDir: "{app}\godot_plugin\addons\godot_ai_agent"; Flags: ignoreversion recursesubdirs createallsubdirs
-; 文档
-Source: "{#DocsSrc}\05-product\user-guide.md"; DestDir: "{app}\documentation"; Flags: ignoreversion
-Source: "{#DocsSrc}\05-product\usage-manual.md"; DestDir: "{app}\documentation"; Flags: ignoreversion
-Source: "{#DocsSrc}\05-product\developer-guide.md"; DestDir: "{app}\documentation"; Flags: ignoreversion
-Source: "{#DocsSrc}\04-operations\runbooks.md"; DestDir: "{app}\documentation"; Flags: ignoreversion
-Source: "{#DocsSrc}\05-product\release-notes\v1.0.0.md"; DestDir: "{app}\documentation"; Flags: ignoreversion
+; 文档：按 docs/ 原目录层级安装，保证文档内相对链接（如 ../07-operations/runbooks.md）可用
+Source: "{#DocsSrc}\*"; DestDir: "{app}\documentation"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 开发过程文档：另提供平铺入口，便于从安装目录直接检索
+Source: "{#DocsSrc}\00-project\plans\*.md"; DestDir: "{app}\documentation\dev-reports"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Godot AI Agent Backend"; Filename: "{app}\Start-Backend.cmd"; WorkingDir: "{app}"
-Name: "{group}\User Guide"; Filename: "{app}\documentation\user-guide.md"
-Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Godot AI Agent Backend"; Filename: "{app}\Start-Backend.cmd"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\{cm:BackendShortcut}"; Filename: "{app}\Start-Backend.cmd"; WorkingDir: "{app}"
+Name: "{group}\{cm:ImportPluginShortcut}"; Filename: "{app}\Import-Plugin.cmd"; WorkingDir: "{app}"
+Name: "{group}\{cm:UserGuideShortcut}"; Filename: "{app}\documentation\05-product\user-guide.md"
+Name: "{group}\{cm:UninstallShortcut}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{cm:BackendShortcut}"; Filename: "{app}\Start-Backend.cmd"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Start-Backend.cmd"; Description: "Launch backend now"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\Start-Backend.cmd"; Description: "{cm:LaunchBackend}"; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallDelete]
 ; 仅清理安装目录内的缓存；用户数据目录（%LOCALAPPDATA%\GodotAIAgent）一律保留
 Type: filesandordirs; Name: "{app}\backend\__pycache__"
+
+[Code]
+var
+  ProjectPage: TInputDirWizardPage;
+  ImportResultText: String;
+
+procedure InitializeWizard;
+begin
+  ProjectPage := nil;
+  { 静默安装不创建可选的路径输入页，避免空路径触发 Inno 的目录校验而中止 }
+  if WizardSilent then
+    Exit;
+  { 在“选择附加任务”之后插入可选的项目导入页；留空即跳过 }
+  ProjectPage := CreateInputDirPage(wpSelectTasks,
+    '导入到 Godot 项目（可选）',
+    '选择要导入插件的 Godot 项目',
+    '安装器会把插件复制到项目的 addons 目录，并在 project.godot 中启用。' +
+    '留空则跳过；安装后可从开始菜单「导入插件到 Godot 项目」随时导入。',
+    True, '');
+  ProjectPage.Add('Godot 项目文件夹（包含 project.godot）：');
+  ProjectPage.Values[0] := '';
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  ProjectDir: String;
+begin
+  Result := True;
+  if (ProjectPage <> nil) and (CurPageID = ProjectPage.ID) then
+  begin
+    ProjectDir := Trim(ProjectPage.Values[0]);
+    if ProjectDir <> '' then
+    begin
+      if not FileExists(AddBackslash(ProjectDir) + 'project.godot') then
+      begin
+        MsgBox('所选文件夹不是 Godot 项目（缺少 project.godot）：' + Chr(13) + Chr(10) + ProjectDir,
+          mbError, MB_OK);
+        Result := False;
+      end;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ProjectDir, ScriptPath, SourceDir, Params: String;
+  ResultCode: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  if (ProjectPage = nil) or (Trim(ProjectPage.Values[0]) = '') then
+    Exit;
+
+  ProjectDir := Trim(ProjectPage.Values[0]);
+  ScriptPath := ExpandConstant('{app}\tools\import-plugin.ps1');
+  SourceDir := ExpandConstant('{app}\godot_plugin\addons\godot_ai_agent');
+  Params := '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' +
+    ScriptPath + '" -ProjectPath "' + ProjectDir + '" -Source "' + SourceDir + '" -Quiet';
+
+  { 导入失败只提示，不影响产品安装结果 }
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '',
+    SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    ImportResultText := '已导入并启用插件：' + ProjectDir
+  else
+    ImportResultText := '插件导入失败（退出码 ' + IntToStr(ResultCode) +
+      '），不影响产品安装。可稍后从开始菜单「导入插件到 Godot 项目」重试；' +
+      '详情见 %LOCALAPPDATA%\GodotAIAgent\logs\import.log';
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (ImportResultText <> '') then
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption +
+      Chr(13) + Chr(10) + Chr(13) + Chr(10) + ImportResultText;
+end;

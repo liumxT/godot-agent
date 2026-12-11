@@ -51,6 +51,7 @@ _SENSITIVE_KEYS = frozenset(
         "client_secret",
         "password",
         "reasoning",
+        "reasoning_content",
         "secret",
         "token",
         "chain_of_thought",
@@ -179,7 +180,9 @@ class AgentObservabilityService:
         tool_calls = int(sum(_usage_value(usage, "tool_calls") for usage in usage_list))
         input_tokens = int(sum(_usage_value(usage, "input_tokens") for usage in usage_list))
         output_tokens = int(sum(_usage_value(usage, "output_tokens") for usage in usage_list))
-        cost_total = sum(_usage_value(usage, "cost_usage", "cost_total") for usage in usage_list)
+        cost_total = sum(
+            _usage_value(usage, "cost", "cost_usage", "cost_total") for usage in usage_list
+        )
 
         terminal = [row for row in execution_rows if row.status in _TERMINAL_EXECUTIONS]
         failed = [row for row in terminal if row.status == EXECUTION_FAILED]
@@ -192,11 +195,11 @@ class AgentObservabilityService:
             if row.agent_instance_id == instance.instance_id and instance.started_at is not None
         ]
         durations = [
-            (row.completed_at - row.started_at).total_seconds()
+            (row.ended_at - row.started_at).total_seconds()
             for row in execution_rows
             if row.status in _TERMINAL_EXECUTIONS
             and row.started_at is not None
-            and row.completed_at is not None
+            and row.ended_at is not None
         ]
 
         events = await self._events.list_all(limit=5000)

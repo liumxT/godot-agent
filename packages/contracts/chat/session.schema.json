@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.godot-ai.local/chat/session.schema.json",
+  "title": "Chat Session",
+  "description": "对话会话视图。会话按项目与客户端隔离，超过保留期由后端标记 EXPIRED 并清理。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "session_id",
+    "project_id",
+    "client_id",
+    "status",
+    "model",
+    "created_at",
+    "updated_at",
+    "message_count"
+  ],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "pattern": "^chs_[a-z0-9]{12}$"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "client_id": {
+      "type": "string",
+      "pattern": "^cli_[a-z0-9]{12}$"
+    },
+    "title": {
+      "type": ["string", "null"],
+      "maxLength": 200
+    },
+    "status": {
+      "enum": ["ACTIVE", "ARCHIVED", "EXPIRED"]
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "created_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "updated_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "expires_at": {
+      "type": ["string", "null"],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "message_count": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

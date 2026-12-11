@@ -22,6 +22,7 @@ from app.api.auth import router as auth_router
 from app.api.bridge import router as bridge_router
 from app.api.builds import router as builds_router
 from app.api.changesets import router as changesets_router
+from app.api.chat import router as chat_router
 from app.api.clients import router as clients_router
 from app.api.demo import router as demo_router
 from app.api.diagnostics import v1_router as diagnostics_router
@@ -73,6 +74,7 @@ ROUTERS: tuple[tuple[str, APIRouter], ...] = (
     ("releases", releases_router),
     ("demo", demo_router),
     ("product", product_router),
+    ("chat", chat_router),
 )
 
 

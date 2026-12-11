@@ -8,6 +8,7 @@ extends "res://addons/godot_ai_agent/core/service.gd"
 
 signal events_received(events: Array)
 signal snapshot_required()
+signal catch_up_completed(last_sequence: int)
 signal publish_failed(code: String, message: String)
 
 const Validator := preload("res://addons/godot_ai_agent/core/contract_validator.gd")
@@ -270,11 +271,18 @@ func _handle_since_success(response: Dictionary) -> void:
 		response.get("data", {}) if typeof(response.get("data")) == TYPE_DICTIONARY else {}
 	)
 	var incoming: Array = data.get("events", [])
+	var before := _last_received_sequence
 	_ingest(incoming)
+	var latest := int(data.get("latest_sequence", _last_received_sequence))
 	if bool(data.get("snapshot_required", false)):
 		snapshot_required.emit()
 	if not _pending_ack.is_empty():
 		flush_ack()
+	# 分页补齐：本地序列仍落后且本页有进展时继续请求下一页。
+	if _last_received_sequence < latest and _last_received_sequence > before:
+		request_since(_last_received_sequence)
+		return
+	catch_up_completed.emit(_last_received_sequence)
 
 
 func _ingest(events: Array) -> void:

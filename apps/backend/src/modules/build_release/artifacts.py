@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from core.errors import (
@@ -112,11 +114,76 @@ def compute_content_hash(files: list[dict[str, Any]]) -> str:
     return _hash_payload({"files": files})
 
 
+def _sha256_of_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
 class ArtifactRegistryService:
     """不可变制品的唯一登记入口。"""
 
-    def __init__(self, database: DatabaseService) -> None:
+    def __init__(self, database: DatabaseService, *, projects: Any = None) -> None:
         self._database = database
+        self._projects = projects
+
+    async def _project_root(self, project_id: str) -> Path | None:
+        if self._projects is None:
+            return None
+        view = await self._projects.get(project_id)
+        raw = getattr(view, "project_root", "")
+        return Path(raw) if raw else None
+
+    def _resolve_file(self, root: Path | None, path: str) -> Path | None:
+        candidate = Path(path)
+        if candidate.is_absolute():
+            return candidate
+        if root is None:
+            return None
+        return root / candidate
+
+    async def artifact_file_paths(self, artifact_id: str) -> dict[str, Path]:
+        """把制品清单映射为真实文件路径（仅返回文件确实存在的条目）。"""
+
+        artifact = await self.get_artifact(artifact_id)
+        root = await self._project_root(artifact.project_id)
+        resolved: dict[str, Path] = {}
+        for entry in artifact.files:
+            path = self._resolve_file(root, str(entry.get("path", "")))
+            if path is not None and path.is_file():
+                resolved[str(entry["path"])] = path
+        return resolved
+
+    async def verify_content_on_disk(self, artifact_id: str) -> ArtifactView:
+        """按真实落盘内容校验制品：文件缺失或哈希不符一律拒绝。
+
+        仅在无法解析项目根目录时报明确错误，绝不退回"仅比对自报清单"。
+        """
+
+        artifact = await self.get_artifact(artifact_id)
+        root = await self._project_root(artifact.project_id)
+        if root is None:
+            raise ArtifactVerificationInvalid(
+                "无法解析项目根目录，不能校验制品真实内容",
+                details={"artifact_id": artifact_id, "project_id": artifact.project_id},
+            )
+        for entry in artifact.files:
+            raw_path = str(entry.get("path", ""))
+            path = self._resolve_file(root, raw_path)
+            if path is None or not path.is_file():
+                raise ArtifactHashMismatch(
+                    "制品文件缺失，无法校验真实内容",
+                    details={"artifact_id": artifact_id, "path": raw_path},
+                )
+            actual = _sha256_of_file(path)
+            if actual != str(entry.get("hash", "")):
+                raise ArtifactHashMismatch(
+                    "制品实际内容哈希与登记不一致",
+                    details={"artifact_id": artifact_id, "path": raw_path, "actual": actual},
+                )
+        return artifact
 
     async def register_artifact(
         self,

@@ -310,7 +310,11 @@ async def test_pause_then_resume_round_trip(tmp_path: Path) -> None:
 
         resumed = await control.resume(instance.instance_id, actor="tester")
         assert resumed.status == "RUNNING"
-        assert (await executions.latest_for_instance(instance.instance_id)).status == "RUNNING"
+        # control.resume 只迁移 Instance；旧 Execution 保持 PAUSED，由 Loop 新建 Execution，
+        # 不得把旧 Execution 重新置为 RUNNING（否则会与 Loop 新建的并存）。
+        latest = await executions.latest_for_instance(instance.instance_id)
+        assert latest.status == "PAUSED"
+        assert latest.execution_id == execution.execution_id
 
         events = _service(app, "agent_event_service", AgentEventService)
         event_types = [
@@ -503,3 +507,107 @@ async def test_recovery_skips_ready_instance(tmp_path: Path) -> None:
         results = await recovery.recover_all()
         matched = [item for item in results if item.instance_id == ctx["instance"].instance_id]
         assert matched and matched[0].decision == "SKIPPED"
+
+
+async def test_recovery_keeps_pending_approval_action(tmp_path: Path) -> None:
+    """E13-B06：重启恢复不得丢失待审批动作，否则 Resume 会绕过审批校验。"""
+
+    async with _running(tmp_path) as app:
+        await _register_model(app)
+        tools = _service(app, "tool_registry_service", ToolRegistryService)
+        await tools.register(
+            name="test.write_file",
+            category="FILE_SYSTEM",
+            description="write file",
+            input_schema={
+                "type": "object",
+                "properties": {"path": {"type": "string", "minLength": 1}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            output_schema={"type": "object", "properties": {"status": {"type": "string"}}},
+            risk_level="R3",
+            required_permissions=("project.write",),
+        )
+        ctx = await _prepare(
+            app,
+            tmp_path,
+            name="recovery_approval_agent",
+            tools=("test.write_file",),
+            risk_ceiling="R3",
+        )
+        gateway = _FakeGateway(
+            [
+                json.dumps(
+                    {
+                        "action": "EXECUTE_TOOL",
+                        "tool": "test.write_file",
+                        "input": {"path": "project.godot"},
+                        "resource_scope": ["file:res://project.godot"],
+                    }
+                )
+            ]
+        )
+        result = await _loop(app, gateway).run(ctx["instance"].instance_id)
+        assert result.status == "WAITING_APPROVAL"
+
+        recovery = _service(app, "agent_recovery_coordinator", RecoveryCoordinator)
+        recovered = await recovery.recover(ctx["instance"].instance_id)
+        assert recovered.decision == "PAUSED"
+        assert recovered.status == "PAUSED"
+
+        checkpoints = _service(app, "agent_checkpoint_service", CheckpointService)
+        latest = await checkpoints.latest(ctx["instance"].instance_id)
+        assert latest is not None
+        assert latest.state["trigger"] == "RECOVERY"
+        assert latest.state["pending_action"]["input"] == {"path": "project.godot"}
+
+        control = _service(app, "agent_control_service", AgentControlService)
+        check = await control.validate_resume(ctx["instance"].instance_id)
+        assert not check.ok
+        assert "APPROVAL_REQUIRED" in check.reasons
+
+        events = _service(app, "agent_event_service", AgentEventService)
+        items = await events.list_after(ctx["instance"].instance_id)
+        event_types = [item.event_type for item in items]
+        assert event_types.count("RECOVERY_STARTED") == 1
+        assert event_types.count("RECOVERY_COMPLETED") == 1
+        assert len({item.event_id for item in items}) == len(items)
+        sequences = [item.sequence_number for item in items]
+        assert sequences == sorted(sequences)
+        assert len(set(sequences)) == len(sequences)
+
+
+async def test_recovery_converges_terminal_execution(tmp_path: Path) -> None:
+    """E13-B06：Execution 已结束但 Instance 未收尾时，恢复应收敛到终态而不是 PAUSED。"""
+
+    async with _running(tmp_path) as app:
+        await _register_model(app)
+        ctx = await _prepare(app, tmp_path, name="terminal_agent")
+        instance, execution = await _start_running(app, ctx)
+        checkpoints = _service(app, "agent_checkpoint_service", CheckpointService)
+        await checkpoints.create(
+            instance_id=instance.instance_id,
+            execution_id=execution.execution_id,
+            trigger="MANUAL",
+        )
+        executions = _service(app, "agent_execution_service", AgentExecutionService)
+        await executions.complete(execution.execution_id, reason="DONE")
+
+        recovery = _service(app, "agent_recovery_coordinator", RecoveryCoordinator)
+        result = await recovery.recover(instance.instance_id)
+        assert result.decision == "TERMINAL"
+        assert result.status == "COMPLETED"
+
+        instances = _service(app, "agent_instance_service", AgentInstanceService)
+        assert (await instances.get(instance.instance_id)).status == "COMPLETED"
+
+        events = _service(app, "agent_event_service", AgentEventService)
+        before = [item.event_type for item in await events.list_after(instance.instance_id)]
+        assert before.count("RECOVERY_STARTED") == 1
+        assert before.count("RECOVERY_COMPLETED") == 1
+
+        again = await recovery.recover(instance.instance_id)
+        assert again.decision == "SKIPPED"
+        after = [item.event_type for item in await events.list_after(instance.instance_id)]
+        assert after == before

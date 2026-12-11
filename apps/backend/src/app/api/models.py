@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import authorize_project_action, enforce_rate_limit, require_authenticated
 from app.schemas.access import PROJECT_ID_PATTERN
+from core.errors import NotFoundError, ValidationFailed
 from core.security.principal import ACTION_E5_MODEL_MANAGE, ACTION_E5_MODEL_READ
 from core.security.tokens import isoformat
 from modules.model_gateway.configuration import (
@@ -16,6 +17,11 @@ from modules.model_gateway.configuration import (
     ProviderConfigurationView,
 )
 from modules.model_gateway.gateway import ModelGatewayService
+from modules.model_gateway.providers.deepseek import (
+    DEEPSEEK_CREDENTIAL_REF,
+    DEEPSEEK_DEFAULT_ENDPOINT,
+    DEEPSEEK_PROVIDER_NAME,
+)
 from modules.model_gateway.registry import ModelRegistryService, ModelView, ProviderView
 
 router = APIRouter(
@@ -42,6 +48,14 @@ class ProviderCreateRequest(BaseModel):
     api_key: str | None = Field(default=None, max_length=512)
     timeout_seconds: int | None = Field(default=None, ge=1, le=600)
     enabled: bool = True
+
+
+class ProviderCredentialRequest(BaseModel):
+    project_id: str = Field(..., pattern=PROJECT_ID_PATTERN)
+    provider_name: str = Field(default="deepseek", min_length=1, max_length=128)
+    api_key: str = Field(..., min_length=1, max_length=512)
+    credential_ref: str | None = Field(default=None, max_length=128)
+    endpoint: str | None = Field(default=None, max_length=512)
 
 
 def _registry(request: Request) -> ModelRegistryService:
@@ -222,6 +236,120 @@ async def create_provider(payload: ProviderCreateRequest, request: Request) -> d
     entry = _format_provider(provider)
     entry["configuration"] = _format_configuration(configuration)
     return entry
+
+
+@router.put(
+    "/providers/credential",
+    summary="保存 Provider 密钥",
+    description="按 Provider 名称写入 API Key（存 Secrets，不落库明文），并确保连接配置可用。",
+    responses=_ERRORS,
+)
+async def update_provider_credential(payload: ProviderCredentialRequest, request: Request) -> dict:
+    await authorize_project_action(request, payload.project_id, ACTION_E5_MODEL_MANAGE)
+    api_key = payload.api_key.strip()
+    if not api_key:
+        raise ValidationFailed("API Key 不能为空")
+    providers = await _registry(request).list_providers()
+    provider = next((item for item in providers if item.name == payload.provider_name), None)
+    if provider is None:
+        raise NotFoundError("Provider 不存在", details={"provider_name": payload.provider_name})
+
+    configuration = await _configuration(request).get(provider.provider_id)
+    credential_ref = (
+        payload.credential_ref
+        or (configuration.credential_ref if configuration else None)
+        or _default_credential_ref(provider.name)
+    )
+    endpoint = (
+        payload.endpoint
+        or (configuration.endpoint if configuration else None)
+        or _default_endpoint(provider.name)
+    )
+    if not endpoint:
+        raise ValidationFailed(
+            "Provider 尚未配置连接地址",
+            details={"provider_name": provider.name},
+        )
+
+    previous = _configuration(request).describe_credential(credential_ref)
+    verified = await _configuration(request).verify_credential(
+        provider.provider_id,
+        api_key=api_key,
+        endpoint=endpoint,
+        timeout_seconds=configuration.timeout_seconds if configuration else None,
+    )
+
+    await _configuration(request).save(
+        provider.provider_id,
+        endpoint=endpoint,
+        api_version=configuration.api_version if configuration else None,
+        credential_ref=credential_ref,
+        api_key=api_key,
+        timeout_seconds=configuration.timeout_seconds if configuration else None,
+        enabled=True,
+        actor_id=request.state.principal.client_id,
+    )
+    status = _configuration(request).describe_credential(credential_ref)
+    warning = ""
+    if previous.get("source") == "ENV":
+        warning = "此前生效的是环境变量 DEEPSEEK_API_KEY，已切换为本次保存的 Key。"
+    elif verified == "UNREACHABLE":
+        warning = "已保存，但当前网络无法校验 Key，首次调用时会再次验证。"
+    return {
+        "provider_id": provider.provider_id,
+        "provider_name": provider.name,
+        "credential_ref": credential_ref,
+        "configured": True,
+        "verified": verified,
+        "source": status.get("source", ""),
+        "masked_key": status.get("masked", ""),
+        "warning": warning,
+    }
+
+
+@router.get(
+    "/providers/credential/status",
+    summary="查询 Provider 密钥状态",
+    description="返回密钥是否已配置、来源（ENV/STORE）与尾号掩码，不返回明文。",
+    responses=_ERRORS,
+)
+async def provider_credential_status(
+    request: Request,
+    project_id: str = Query(..., pattern=PROJECT_ID_PATTERN),
+    provider_name: str = Query(default=DEEPSEEK_PROVIDER_NAME),
+) -> dict:
+    await authorize_project_action(request, project_id, ACTION_E5_MODEL_READ)
+    providers = await _registry(request).list_providers()
+    provider = next((item for item in providers if item.name == provider_name), None)
+    if provider is None:
+        raise NotFoundError("Provider 不存在", details={"provider_name": provider_name})
+    configuration = await _configuration(request).get(provider.provider_id)
+    credential_ref = (
+        configuration.credential_ref if configuration else None
+    ) or _default_credential_ref(provider.name)
+    status = _configuration(request).describe_credential(credential_ref)
+    return {
+        "provider_id": provider.provider_id,
+        "provider_name": provider.name,
+        "credential_ref": credential_ref,
+        "configured": bool(status.get("configured")),
+        "source": status.get("source", "MISSING"),
+        "masked_key": status.get("masked", ""),
+        "endpoint": (configuration.endpoint if configuration else _default_endpoint(provider.name)),
+        "enabled": bool(configuration and configuration.enabled),
+    }
+
+
+def _default_credential_ref(provider_name: str) -> str:
+    if provider_name == DEEPSEEK_PROVIDER_NAME:
+        return DEEPSEEK_CREDENTIAL_REF
+    return f"{provider_name}.api_key"
+
+
+def _default_endpoint(provider_name: str) -> str | None:
+    if provider_name == DEEPSEEK_PROVIDER_NAME:
+        return DEEPSEEK_DEFAULT_ENDPOINT
+    return None
 
 
 @router.post(

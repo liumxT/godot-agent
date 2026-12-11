@@ -13,9 +13,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import shutil
+import tempfile
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from core.errors import ValidationFailed
@@ -79,7 +82,16 @@ def verify_signature(payload: Mapping[str, Any], signature: str | None, key: byt
     if not key:
         return SIGNATURE_INVALID
     expected = sign_manifest(payload, key)
-    return SIGNATURE_SIGNED if hmac.compare_digest(expected, signature) else SIGNATURE_INVALID
+    try:
+        provided = signature.encode("ascii")
+    except UnicodeEncodeError:
+        # 非 ASCII 签名不可能等于十六进制摘要，直接判无效，避免 compare_digest 抛错。
+        return SIGNATURE_INVALID
+    return (
+        SIGNATURE_SIGNED
+        if hmac.compare_digest(expected.encode("ascii"), provided)
+        else SIGNATURE_INVALID
+    )
 
 
 def _valid_sha256(value: str) -> bool:
@@ -116,9 +128,33 @@ def _operation_dict(record: UpdateOperationModel) -> dict[str, Any]:
 
 
 class UpdateService:
-    def __init__(self, database: DatabaseService, secret_store: Any | None = None) -> None:
+    def __init__(
+        self,
+        database: DatabaseService,
+        secret_store: Any | None = None,
+        *,
+        package_dir: str | None = None,
+    ) -> None:
         self._database = database
         self._secret_store = secret_store
+        self._package_dir = (
+            Path(package_dir) if package_dir else Path(tempfile.mkdtemp(prefix="upd_pkg_"))
+        )
+        self._package_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _sha256_bytes(data: bytes) -> str:
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    def _sha256_file(self, path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        return "sha256:" + digest.hexdigest()
+
+    def _staged_path(self, operation_id: str) -> Path:
+        return self._package_dir / f"{operation_id}.bin"
 
     def _signing_key(self) -> bytes | None:
         if self._secret_store is None:
@@ -247,9 +283,51 @@ class UpdateService:
             await session.flush()
             return _operation_dict(operation)
 
-    async def install(self, operation_id: str) -> dict[str, Any]:
-        now = _now()
+    async def stage_package(
+        self,
+        operation_id: str,
+        *,
+        source_path: str | None = None,
+        source_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
+        """下载/接收更新包，计算真实 SHA-256 并与 manifest.package_hash 比对，落盘暂存。"""
+        if source_path is None and source_bytes is None:
+            raise ValidationFailed("未提供更新包内容", details={})
+        async with self._database.session() as session:
+            operation = await UpdateOperationRepository(session).get(operation_id)
+            if operation is None:
+                raise ValidationFailed("更新操作不存在", details={"operation_id": operation_id})
+            manifest = await UpdateManifestRepository(session).get(operation.manifest_id)
+            if manifest is None:
+                raise ValidationFailed("更新清单不存在", details={})
+            expected_hash = manifest.package_hash
+
+        data = source_bytes if source_bytes is not None else Path(source_path).read_bytes()
+        actual_hash = self._sha256_bytes(data)
+        if actual_hash != expected_hash:
+            await self.mark_failed(operation_id, "更新包 SHA-256 与清单不一致")
+            raise ValidationFailed(
+                "更新包内容与清单 package_hash 不匹配",
+                details={"expected": expected_hash, "actual": actual_hash},
+            )
+
+        staged = self._staged_path(operation_id)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(data)
+        if self._sha256_file(staged) != expected_hash:
+            await self.mark_failed(operation_id, "更新包落盘后哈希校验失败")
+            raise ValidationFailed("更新包落盘后哈希校验失败", details={})
+
         async with self._database.session() as session, transaction(session):
+            operation = await UpdateOperationRepository(session).get(operation_id)
+            operation.status = UPDATE_DOWNLOADED
+            operation.current_step = "downloaded"
+            operation.updated_at = _now()
+            await session.flush()
+            return _operation_dict(operation)
+
+    async def install(self, operation_id: str, *, install_dir: str | None = None) -> dict[str, Any]:
+        async with self._database.session() as session:
             operation = await UpdateOperationRepository(session).get(operation_id)
             if operation is None:
                 raise ValidationFailed("更新操作不存在", details={"operation_id": operation_id})
@@ -261,6 +339,35 @@ class UpdateService:
                 raise ValidationFailed(
                     "当前状态不允许安装更新", details={"status": operation.status}
                 )
+            manifest = await UpdateManifestRepository(session).get(operation.manifest_id)
+            if manifest is None:
+                raise ValidationFailed("更新清单不存在", details={})
+            expected_hash = manifest.package_hash
+            to_version = operation.to_version
+
+        staged = self._staged_path(operation_id)
+        if not staged.exists():
+            await self.mark_failed(operation_id, "未下载更新包，禁止安装")
+            raise ValidationFailed("未下载更新包，禁止安装", details={"operation_id": operation_id})
+        if self._sha256_file(staged) != expected_hash:
+            await self.mark_failed(operation_id, "更新包 SHA-256 与清单不一致")
+            raise ValidationFailed("更新包内容与清单 package_hash 不匹配", details={})
+
+        target_dir = Path(install_dir) if install_dir else (self._package_dir / "installed")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / f"update_{to_version}.bin"
+        try:
+            shutil.copy2(staged, target)
+        except OSError as exc:
+            await self.mark_failed(operation_id, f"更新包替换失败: {exc}")
+            raise ValidationFailed("更新包替换失败", details={"error": str(exc)}) from exc
+        if self._sha256_file(target) != expected_hash:
+            await self.mark_failed(operation_id, "替换后更新包哈希校验失败")
+            raise ValidationFailed("替换后更新包哈希校验失败", details={})
+
+        now = _now()
+        async with self._database.session() as session, transaction(session):
+            operation = await UpdateOperationRepository(session).get(operation_id)
             operation.status = UPDATE_INSTALLING
             operation.current_step = "install"
             operation.updated_at = now

@@ -70,6 +70,7 @@ from modules.verification.defect import (
 )
 from modules.verification.evidence import (
     evidence_context_problems,
+    file_reference_path,
     verify_file_reference,
 )
 from modules.verification.impact import (
@@ -1851,7 +1852,16 @@ class VerificationService:
                         "验证执行不属于该活动",
                         details={"run_id": run_id, "campaign_id": campaign_id},
                     )
-            await self._ensure_evidence(session, campaign.project_id, evidence_ids)
+            evidence_rows = await self._ensure_evidence(session, campaign.project_id, evidence_ids)
+            if (
+                result_status == RESULT_PASSED
+                and run_id is None
+                and not any(self._evidence_substantiated(row) for row in evidence_rows.values())
+            ):
+                raise VerificationResultInvalid(
+                    "通过结果必须关联真实运行或可验证的文件证据，不接受自报",
+                    details={"campaign_id": campaign_id},
+                )
             verified_at = now if result_status in EXECUTED_RESULT_STATUSES else None
             entity = VerificationResultModel(
                 result_id=_new_id("vrs"),
@@ -1988,6 +1998,7 @@ class VerificationService:
         self,
         environment_id: str,
         *,
+        project_id: str,
         status: str | None = None,
         runtime_instance_id: str | None = None,
     ) -> RuntimeEnvironmentView:
@@ -2000,6 +2011,12 @@ class VerificationService:
             entity = await repository.get(environment_id)
             if entity is None:
                 raise NotFoundError("运行时环境不存在", details={"environment_id": environment_id})
+            # 鉴权必须在写入前完成：跨项目请求在事务内拒绝，抛错即回滚，不产生脏写。
+            if entity.project_id != project_id:
+                raise NotFoundError(
+                    "运行时环境不属于该项目",
+                    details={"environment_id": environment_id, "project_id": project_id},
+                )
             if status is not None:
                 entity.status = status
             if runtime_instance_id is not None:
@@ -3291,9 +3308,9 @@ class VerificationService:
 
     async def _ensure_evidence(
         self, session: Any, project_id: str, evidence_ids: tuple[str, ...]
-    ) -> None:
+    ) -> dict[str, Any]:
         if not evidence_ids:
-            return
+            return {}
         rows = await EvidenceRepository(session).list_by_ids(evidence_ids)
         found = {row.evidence_id: row for row in rows}
         missing = [item for item in evidence_ids if item not in found]
@@ -3308,3 +3325,14 @@ class VerificationService:
             raise VerificationEvidenceStale(
                 "引用的证据已失效或不属于该项目", details={"invalid": stale}
             )
+        return found
+
+    @staticmethod
+    def _evidence_substantiated(row: Any) -> bool:
+        """证据必须可追溯：绑定真实执行，或文件证据真实存在且哈希一致。"""
+
+        if row.verification_run_id:
+            return True
+        if file_reference_path(row.source_reference) is None:
+            return False
+        return not verify_file_reference(row.source_reference, row.content_hash)

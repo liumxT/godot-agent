@@ -27,6 +27,7 @@
 15. [诊断与技术支持](#15-诊断与技术支持)
 16. [故障排查](#16-故障排查)
 17. [快捷参考](#17-快捷参考)
+18. [编辑器内对话与 Agent 审批](#18-编辑器内对话与-agent-审批)
 
 ---
 
@@ -165,6 +166,7 @@ Godot AI Agent Platform 在 Godot 编辑器旁运行一个本地后端，通过 
 | --- | --- | --- |
 | OpenAI | GPT 系列模型 | `OPENAI_API_KEY` |
 | Anthropic | Claude 系列模型 | `ANTHROPIC_API_KEY` |
+| DeepSeek | `deepseek-chat` / `deepseek-reasoner`，走 OpenAI 兼容适配器 | `DEEPSEEK_API_KEY` |
 | 本地 | 兼容 OpenAI API 的本地模型 | 本地地址 |
 
 ### 4.2 配置 Provider
@@ -176,6 +178,33 @@ Godot AI Agent Platform 在 Godot 编辑器旁运行一个本地后端，通过 
 4. 选择默认模型
 
 > ⚠️ 模型不可用时直接报错，**不会自动切换到其他模型**。请确保选择的模型已注册且可用。
+
+### 4.2.1 DeepSeek 接入
+
+DeepSeek 复用 OpenAI 兼容适配器，无需安装额外 SDK：
+
+```ini
+DEEPSEEK_API_KEY=sk-...          # 可选：仅作为界面尚未保存 Key 时的回退来源
+GODOT_AI_MODEL_PROVIDER=deepseek
+GODOT_AI_MODEL_GATEWAY_DEEPSEEK_ENDPOINT=https://api.deepseek.com/v1   # 可替换为代理地址
+```
+
+- 密钥只从环境变量或系统凭据库读取，不写入 SQLite，也不允许明文配置；
+- 密钥缺失时不会静默降级到其他模型，也不会发起任何外部请求；
+- 默认模型 `deepseek-chat`，可选 `deepseek-reasoner`（推理模式成本更高）。
+
+也可以在 Godot 编辑器右侧「Godot AI Agent 连接」面板填写「模型 Key」并点击保存，
+后端会先调用 `GET /models` 校验 Key，再写入系统凭据库并立即生效，无需重启；
+输入框为密码模式，保存成功后会显示尾号掩码（如 `****f39d`）并自动清空。
+「AI 助手」面板顶部也提供同样的「模型 Key」行，连接后可直接修改。
+
+> 建议只保留一处密钥来源。若同时存在环境变量与界面保存的 Key：
+> 界面保存后当前进程会立即改用新 Key；但后端重启后环境变量会重新优先。
+> 遇到「保存成功但仍认证失败」时，先检查是否还有旧的 `DEEPSEEK_API_KEY` 环境变量。
+>
+> 保存时的校验失败会明确区分：Key 无效（`MODEL_AUTH_ERROR`）、余额不足
+> （`MODEL_QUOTA_EXCEEDED`）、限流（`MODEL_RATE_LIMITED`）；网络不通只会提示
+> “已保存但暂未能验证”，不会拒绝保存。
 
 ### 4.3 模型选择规则
 
@@ -678,9 +707,13 @@ GODOT_AI_DATA_DIR=<数据目录>/data
 GODOT_AI_DATABASE_URL=sqlite+aiosqlite:///<数据目录>/data/godot_ai_agent.db
 GODOT_AI_LOG_DIR=<数据目录>/logs
 
-# 运行环境与模型 Provider（none / openai / anthropic / 本地）
+# 运行环境与模型 Provider（none / openai / anthropic / deepseek / 本地）
 GODOT_AI_ENVIRONMENT=development
 GODOT_AI_MODEL_PROVIDER=none
+
+# DeepSeek（OpenAI 兼容）
+DEEPSEEK_API_KEY=sk-...
+GODOT_AI_MODEL_GATEWAY_DEEPSEEK_ENDPOINT=https://api.deepseek.com/v1
 ```
 
 > API Key、Token 不属于上述环境变量，统一经系统凭据库存储，在配置中以 `cred://` 等引用（见第 12.3 节）。
@@ -711,11 +744,58 @@ python scripts/release/build_product.py --output release
 
 ---
 
+## 18. 编辑器内对话与 Agent 审批
+
+### 18.1 打开聊天面板
+
+启用插件并连接后端后，编辑器右侧出现 `AI 助手` 标签页（与 `AI Agent` 状态面板并列）：
+
+- 消息区区分用户、助手与工具卡片；
+- 输入区在未连接时禁用并提示；
+- 支持流式逐字输出，发送后可随时点击"停止"。
+
+### 18.2 普通对话
+
+1. 在输入框描述需求，点击发送；
+2. 回复按 `chat.started → chat.delta → chat.usage → chat.completed` 流式展示；
+3. 面板显示当前模型、本轮 token 用量与累计费用；
+4. 断开后重新连接会拉取最近会话与已落库消息，不产生重复消息。
+
+### 18.3 额度（预算）设置
+
+- 系统**不设默认额度**；首次让 Agent 执行改动前，需要在本轮输入框旁的预算项填写 `max_tokens`；
+- 达到上限后执行暂停并请求确认，**不会自动续跑**；
+- 预算与用量仅用于统计与提示，费用估算按模型单价计算。
+
+### 18.4 审批弹窗
+
+Agent 的写文件与执行命令必须经确认：
+
+- 弹窗展示工具名、风险等级、目标路径、参数摘要与 **diff 预览**；
+- 可选项：`允许一次` / `允许本会话同类操作` / `拒绝`；
+- 超时未响应按拒绝处理；
+- 敏感文件（如 `project.godot`、`*.key`、`secrets*`）默认拒绝，确需读取时走特殊询问并仅授权单次；
+- 拒绝后 Agent 停止该动作并说明原因；写入完成后会做语法/格式校验，失败自动回退并报告。
+
+### 18.5 执行时间线与断线恢复
+
+- 工具调用与审批以卡片形式进入时间线，可展开查看参数与结果；
+- 断线重连后按检查点续跑，不重复执行已完成步骤；
+- 执行轨迹可通过 `GET /api/v1/chat/sessions/{id}/runs` 查询。
+
+### 18.6 已知限制
+
+- 聊天会话到 Agent 实例的映射持久化在 `chat_agent_runs` 表，后端重启后仍可查询执行轨迹并恢复「审批等待中」的轮次；
+- `max_cost` 已纳入执行预算：每次模型调用后累计费用，超出上限立即中断本轮并返回 `BUDGET_EXCEEDED`；
+- 费用按当前生效的模型价格估算，未配置价格的模型不产生费用统计（此时请用 `max_tokens` 控制额度）。
+
+---
+
 ## 相关文档
 
 - [用户指南](user-guide.md) — 入门概览
 - [开发者与集成指南](developer-guide.md) — 二次开发
-- [运维手册（Runbook）](../04-operations/runbooks.md) — 故障处置
+- [运维手册（Runbook）](../07-operations/runbooks.md) — 故障处置
 - [发布说明 v1.0.0 GA](release-notes/v1.0.0.md) — 版本变更
 - [Secrets 管理规范](../03-development/secrets.md) — 密钥管理
 

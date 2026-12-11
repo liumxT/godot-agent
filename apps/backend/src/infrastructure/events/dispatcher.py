@@ -17,6 +17,7 @@ from core.errors import ShutdownTimeout
 from core.events.model import Event, invoke_handler
 from core.events.registry import EventRegistry
 from core.logging import get_logger, log_event
+from core.tasks import TaskState
 from infrastructure.database.errors import summarize_error
 from infrastructure.database.service import DatabaseService
 from infrastructure.database.transaction import transaction
@@ -57,21 +58,35 @@ class EventDispatcher:
         self._logger = get_logger("backend.events")
         self._stopping = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._started = False
+        self._embedded = False
 
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    @property
+    def task_state(self) -> TaskState:
+        """存活状态；启动过但引用丢失时必须视为不可判定。"""
+
+        if self._task is not None:
+            return TaskState.STOPPED if self._task.done() else TaskState.RUNNING
+        if self._embedded:
+            return TaskState.STOPPED
+        return TaskState.LOST if self._started else TaskState.NOT_STARTED
+
     async def start(self) -> None:
         if self._task is not None:
             return
 
+        self._started = True
         # 中断恢复：上次进程遗留的 publishing 行重新进入待派发
         async with self._database.session() as session, transaction(session):
             await self._outbox.reset_publishing(session)
 
         if self._database.is_ephemeral:
             # 内存库无法安全承载后台并发连接，测试请直接调用 dispatch_once()
+            self._embedded = True
             log_event(
                 self._logger,
                 logging.INFO,
@@ -86,8 +101,8 @@ class EventDispatcher:
 
     async def stop(self) -> None:
         task = self._task
-        self._task = None
         if task is None:
+            self._started = False
             return
 
         self._stopping.set()
@@ -100,6 +115,11 @@ class EventDispatcher:
             raise ShutdownTimeout(
                 "事件派发停止超时", details={"timeout": self._stop_timeout}
             ) from exc
+        finally:
+            # 只在实际终止后清除引用；stop 被外层取消时保留引用供门控观测。
+            if task.done():
+                self._task = None
+                self._started = False
         log_event(self._logger, logging.INFO, "event_dispatcher_stopped", component="events")
 
     async def dispatch_once(self) -> DispatchReport:
@@ -116,11 +136,30 @@ class EventDispatcher:
                 failed += 1
                 continue
 
-            errors, skipped_handlers = await self._deliver(event)
-            skipped += skipped_handlers
-            if errors:
-                await self._mark_failed(message.id, "; ".join(errors)[:_ERROR_LIMIT])
+            try:
+                errors, skipped_handlers = await self._deliver(event)
+                skipped += skipped_handlers
+                if errors:
+                    await self._mark_failed(message.id, "; ".join(errors)[:_ERROR_LIMIT])
+                    failed += 1
+                    log_event(
+                        self._logger,
+                        logging.ERROR,
+                        "event_dispatch_failed",
+                        component="events",
+                        correlation_id=event.correlation_id,
+                        error_code="EVENT_DISPATCH_FAILED",
+                    )
+                else:
+                    await self._mark_published(message.id)
+                    published += 1
+            except Exception as exc:  # noqa: BLE001 - 投递/状态推进异常不能把行留在 publishing
                 failed += 1
+                try:
+                    await self._mark_failed(message.id, summarize_error(exc)[:_ERROR_LIMIT])
+                except Exception:
+                    # 标记失败也失败时只能留给重启 reset_publishing 兜底。
+                    self._logger.exception("event_dispatch_mark_failed_error")
                 log_event(
                     self._logger,
                     logging.ERROR,
@@ -129,9 +168,6 @@ class EventDispatcher:
                     correlation_id=event.correlation_id,
                     error_code="EVENT_DISPATCH_FAILED",
                 )
-            else:
-                await self._mark_published(message.id)
-                published += 1
 
         return DispatchReport(
             claimed=len(messages),

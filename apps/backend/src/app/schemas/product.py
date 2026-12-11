@@ -52,6 +52,7 @@ class PluginInstallApplyRequest(StrictModel):
     plan: dict[str, Any]
     confirmed: bool = False
     overwrite_user_modified: bool = False
+    source_dir: str | None = Field(default=None, max_length=1024)
 
 
 class FirstRunRequest(StrictModel):
@@ -89,6 +90,10 @@ class UpdateManifestRequest(StrictModel):
 class UpdateOperationRequest(StrictModel):
     manifest_id: str = Field(min_length=1, max_length=64)
     user_approved: bool = False
+
+
+class UpdateStageRequest(StrictModel):
+    source_path: str | None = Field(default=None, max_length=1024)
 
 
 class MigrationPlanRequest(StrictModel):

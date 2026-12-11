@@ -314,6 +314,28 @@ class ModelCallFailed(AppError):
     status_code = 502
 
 
+class ModelAuthFailed(AppError):
+    """模型 Key 无效、过期或无权限。"""
+
+    code = "MODEL_AUTH_ERROR"
+    status_code = 502
+
+
+class ModelRateLimited(AppError):
+    """模型调用被 Provider 限流。"""
+
+    code = "MODEL_RATE_LIMITED"
+    status_code = 429
+    retryable = True
+
+
+class ModelQuotaExceeded(AppError):
+    """模型账户余额或额度不足。"""
+
+    code = "MODEL_QUOTA_EXCEEDED"
+    status_code = 402
+
+
 class ModelRequestUnknown(AppError):
     """E5：请求已发送但结果未知，不能按失败直接重试。"""
 
@@ -513,6 +535,14 @@ class AgentStateInvalid(AppError):
 
     code = "AGENT_STATE_INVALID"
     status_code = 409
+
+
+class AgentLoopSpawnFailed(AppError):
+    """Agent 执行循环任务创建失败；Instance 可能短暂停留在 RUNNING。"""
+
+    code = "AGENT_LOOP_SPAWN_FAILED"
+    status_code = 500
+    retryable = True
 
 
 class AgentBudgetExceeded(AppError):

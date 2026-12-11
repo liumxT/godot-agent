@@ -11,7 +11,7 @@ const PluginLog := preload("res://addons/godot_ai_agent/core/logger.gd")
 
 ## 仅包含 E3 阶段必需的默认值；地址来源优先级由 Discovery 服务负责。
 const DEFAULT_CONFIG := {
-	"backend_url": "http://127.0.0.1:8765",
+	"backend_url": "http://127.0.0.1:8877",
 	"auto_connect": true,
 }
 

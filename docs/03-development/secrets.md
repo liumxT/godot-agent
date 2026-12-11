@@ -44,6 +44,18 @@ api_key = require_secret(store, "openai.api_key")  # 缺失 → ConfigError
 3. 删除：`store.delete(name)`，不存在的条目视为成功（幂等）。
 4. 备份：凭证库由操作系统负责，不纳入项目数据库备份范围。
 
+### 5.1 环境变量回退与来源
+
+- `EnvFirstSecretStore` 只为显式登记的名称读取环境变量（如
+  `deepseek.api_key` ← `DEEPSEEK_API_KEY`），其余名称原样转发。
+- 优先级：环境变量 > 凭证库；但通过 `set()` 保存的密钥在当前进程内立即优先，
+  避免用户刚保存的新 Key 被启动时的旧环境变量遮蔽。
+- `source(name)` 返回 `ENV` / `STORE` / `MISSING`，`describe(name)` 返回来源与
+  尾号掩码，用于设置页展示；两者都不会返回明文。
+- 保存 Provider 密钥时先调用 `GET /models` 验证：401/403 → `MODEL_AUTH_ERROR`，
+  402 → `MODEL_QUOTA_EXCEEDED`，429 → `MODEL_RATE_LIMITED`；网络不可达时
+  仍保存并标记 `UNREACHABLE`。
+
 ## 6. 失败处理
 
 | 场景 | 行为 |

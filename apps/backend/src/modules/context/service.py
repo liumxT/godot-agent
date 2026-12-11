@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import uuid4
 
@@ -51,6 +51,40 @@ __all__ = [
 
 TOKEN_ESTIMATE_METHOD = "CHARS_DIV_4"
 _BUDGET_EXCEEDED_WARNING = "CONTEXT_BUDGET_EXCEEDED"
+_REDACTED = "[REDACTED]"
+_SENSITIVE_CONTEXT_KEYS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "client_secret",
+        "password",
+        "private_key",
+        "refresh_token",
+        "secret",
+        "token",
+    }
+)
+
+
+def _is_sensitive_key(key: object) -> bool:
+    return str(key).lower().replace("-", "_") in _SENSITIVE_CONTEXT_KEYS
+
+
+def _redact_secrets(value: Any, *, depth: int = 0) -> Any:
+    """递归脱敏 Context 内容，禁止凭证被持久化或送入模型。"""
+
+    if depth > 16:
+        return _REDACTED
+    if isinstance(value, Mapping):
+        return {
+            key: (_REDACTED if _is_sensitive_key(key) else _redact_secrets(item, depth=depth + 1))
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_secrets(item, depth=depth + 1) for item in value]
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +161,7 @@ class ContextAssemblyService:
         self._validate_request(request)
         assembled = list(await self._default_layers(request))
         assembled.extend(self._validate_layers(request, layers))
+        assembled = [replace(item, content=_redact_secrets(item.content)) for item in assembled]
         assembled.sort(key=lambda item: CONTEXT_LAYER_ORDER.index(item.layer))
 
         source_refs = tuple(dict.fromkeys(ref for item in assembled for ref in item.source_refs))

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -21,11 +22,16 @@ from core.events.bus import EventBus
 from core.events.registry import EventRegistry
 from core.lifecycle.manager import LifecycleManager
 from core.logging import configure_logging, flush_logging, get_logger, log_event
+from core.tasks import BackgroundTaskManager
 from infrastructure.database.backup import BackupService
 from infrastructure.database.manager import MigrationService
 from infrastructure.database.service import DatabaseService
 from infrastructure.events.dispatcher import EventDispatcher
-from infrastructure.secrets.store import KeyringSecretStore, MemorySecretStore
+from infrastructure.secrets.store import (
+    EnvFirstSecretStore,
+    KeyringSecretStore,
+    MemorySecretStore,
+)
 from infrastructure.security.bootstrap import BootstrapTokenStore
 from infrastructure.security.rate_limit import ConcurrencyLimiter, SlidingWindowRateLimiter
 from modules.access.service import ProjectAccessService
@@ -43,9 +49,11 @@ from modules.agent_runtime.model_binding import AgentModelBindingService
 from modules.agent_runtime.observability import AgentObservabilityService
 from modules.agent_runtime.planning import PlanningService
 from modules.agent_runtime.recovery import RecoveryCoordinator
+from modules.agent_runtime.run_registry import AgentInstanceRunRegistry
 from modules.agent_runtime.scheduler import AgentScheduler
 from modules.agent_runtime.service import DefinitionRegistryService
 from modules.agent_runtime.tool_binding import AgentToolBindingService
+from modules.agent_runtime.worker import AgentExecutionRunner
 from modules.approval.repository import ApprovalRepository
 from modules.approval.service import ApprovalService
 from modules.asset_pipeline.briefs import AssetBriefService
@@ -79,6 +87,9 @@ from modules.build_release.signing import SigningService
 from modules.build_release.smoke_test import ArtifactVerificationService, SmokeTestService
 from modules.changeset.repository import ChangeSetRepository
 from modules.changeset.service import ChangeSetService
+from modules.chat.agent_runner import ChatAgentRunner
+from modules.chat.retention import ChatRetentionService, ChatRetentionTask
+from modules.chat.service import ChatService
 from modules.client.service import AuthCleanupTask, AuthService, ClientService
 from modules.context.service import ContextAssemblyService
 from modules.demo_game.service import DemoGameService
@@ -88,6 +99,10 @@ from modules.editor_session.service import EditorSessionService
 from modules.lease.service import LeaseService
 from modules.model_gateway.configuration import ProviderConfigurationService
 from modules.model_gateway.gateway import ModelGatewayService
+from modules.model_gateway.providers.deepseek import (
+    DEEPSEEK_SECRET_ENV_MAP,
+    ensure_deepseek,
+)
 from modules.model_gateway.providers.registry import default_adapter_registry
 from modules.model_gateway.registry import ModelRegistryService
 from modules.model_gateway.routing import ModelRoutingService
@@ -144,11 +159,13 @@ from modules.tool.adapters import ToolAdapterRegistry
 from modules.tool.approval import ToolApprovalGate
 from modules.tool.audit import ToolAuditService
 from modules.tool.catalog import ensure_builtin_tools
+from modules.tool.command_adapter import CommandToolAdapter
 from modules.tool.execution import ToolExecutionService
 from modules.tool.file_adapter import FileToolAdapter
 from modules.tool.godot_adapter import GodotToolAdapter
 from modules.tool.locks import ResourceLockService
 from modules.tool.permissions import ToolPermissionEngine
+from modules.tool.policy_sensitive import SensitiveAccessRegistry
 from modules.tool.recovery import ToolRecoveryService
 from modules.tool.registry import ToolRegistryService
 from modules.tool.verification import ToolVerificationService
@@ -260,6 +277,35 @@ def apply_logging(settings: Settings) -> None:
     )
 
 
+def start_agent_recovery_sweep(
+    *,
+    task_manager: BackgroundTaskManager,
+    services: ServiceRegistry,
+    logger: logging.Logger,
+) -> asyncio.Task[Any] | None:
+    """启动受管的 Agent 恢复扫描；没有恢复协调器时不启动任务。"""
+
+    recovery = services.try_get("agent_recovery_coordinator")
+    if not isinstance(recovery, RecoveryCoordinator):
+        return None
+
+    async def _sweep() -> None:
+        try:
+            results = await recovery.recover_all()
+        except Exception:
+            # 恢复失败不能阻断启动，只记录日志。
+            logger.exception("agent_recovery_failed")
+            return
+        log_event(
+            logger,
+            logging.INFO,
+            "agent_recovery_completed",
+            message=f"recovered={len(results)}",
+        )
+
+    return task_manager.create(_sweep(), name="agent-recovery-sweep")
+
+
 def register_startup_steps(
     manager: LifecycleManager, *, settings: Settings, services: ServiceRegistry
 ) -> None:
@@ -290,10 +336,25 @@ def register_startup_steps(
         await migration.run()
         services.register("migration", migration)
 
+    async def _run_schema_upgrade() -> None:
+        """仅把 schema 升级到 head，不注册服务。
+
+        供 ``ProductMigrationService.execute`` 作为可重复调用的真实 runner：
+        启动阶段已由 ``_run_migrations`` 注册过 ``migration`` 服务，这里若再
+        ``register`` 会触发“服务重复注册”异常并被吞进 ``RECOVERY_REQUIRED``，
+        造成假失败。升级本身（alembic ``upgrade head``）是幂等的，可重复调用。
+        """
+        database = services.get("database", DatabaseService)
+        await MigrationService(settings, database=database).run()
+
     async def _init_auth() -> None:
         database = services.get("database", DatabaseService)
         is_test = settings.environment is Environment.test
-        secret_store = MemorySecretStore() if is_test else KeyringSecretStore()
+        secret_store = (
+            MemorySecretStore()
+            if is_test
+            else EnvFirstSecretStore(KeyringSecretStore(), DEEPSEEK_SECRET_ENV_MAP)
+        )
         bootstrap = BootstrapTokenStore(
             settings.data_dir,
             filename=settings.bootstrap_token_file,
@@ -378,9 +439,15 @@ def register_startup_steps(
             secret_store,
             adapters=adapter_registry,
             default_timeout_seconds=settings.model_gateway_default_timeout_seconds,
+            # 测试环境不访问真实 Provider，避免网络依赖导致 CI 不稳定。
+            verify_credentials=settings.environment is not Environment.test,
         )
         model_registry_service = ModelRegistryService(database)
-        model_routing_service = ModelRoutingService(model_registry_service)
+        model_routing_service = ModelRoutingService(
+            model_registry_service,
+            mode=settings.model_gateway_mode,
+            default_model_key=settings.model_gateway_default_model_key,
+        )
         model_gateway_service = ModelGatewayService(
             database,
             secret_store,
@@ -502,9 +569,15 @@ def register_startup_steps(
             audits=tool_audit_service,
         )
         editor_command_hub = EditorCommandHub()
+        sensitive_grants = SensitiveAccessRegistry()
         tool_adapter_registry.register(GodotToolAdapter(editor_command_hub))
+        tool_adapter_registry.register(CommandToolAdapter(project_registry_service))
         tool_adapter_registry.register(
-            FileToolAdapter(project_registry_service, hub=editor_command_hub)
+            FileToolAdapter(
+                project_registry_service,
+                hub=editor_command_hub,
+                grants=sensitive_grants,
+            )
         )
         try:
             await ensure_builtin_tools(tool_registry_service)
@@ -524,6 +597,24 @@ def register_startup_steps(
                 "capability_catalog_failed",
                 component="multi_agent",
             )
+        if settings.environment is not Environment.test:
+            try:
+                await ensure_deepseek(
+                    model_registry_service,
+                    provider_configuration_service,
+                    secret_store,
+                    endpoint=settings.model_gateway_deepseek_endpoint,
+                    input_price=settings.model_gateway_deepseek_input_price,
+                    output_price=settings.model_gateway_deepseek_output_price,
+                )
+            except Exception:  # noqa: BLE001 - 接入登记失败不阻断启动，调用时仍显式报错
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "deepseek_setup_failed",
+                    component="model_gateway",
+                    error_code="INFRASTRUCTURE_ERROR",
+                )
         try:
             await auth_service.purge_expired()
             await session_service.expire_stale()
@@ -602,6 +693,33 @@ def register_startup_steps(
         services.register("model_gateway_service", model_gateway_service)
         services.register("prompt_service", prompt_service)
         services.register("context_assembly_service", context_assembly_service)
+        chat_service = ChatService(
+            database,
+            projects=project_registry_service,
+            gateway=model_gateway_service,
+            routing=model_routing_service,
+            registry=model_registry_service,
+            prompts=prompt_service,
+            contexts=context_assembly_service,
+            retention_days=settings.chat_retention_days,
+            max_messages_per_session=settings.chat_max_messages_per_session,
+            default_model_key=settings.model_gateway_default_model_key,
+            default_max_output_tokens=settings.chat_default_max_output_tokens,
+            history_max_messages=settings.chat_history_max_messages,
+            context_max_chars=settings.chat_context_max_chars,
+            system_prompt_name=settings.chat_system_prompt_name,
+        )
+        chat_retention_service = ChatRetentionService(
+            database, retention_days=settings.chat_retention_days
+        )
+        chat_retention_task = ChatRetentionTask(
+            chat_retention_service, interval_seconds=settings.chat_cleanup_interval_seconds
+        )
+        services.register("chat_service", chat_service)
+        services.register("chat_retention_service", chat_retention_service)
+        services.register("chat_retention_task", chat_retention_task)
+        if settings.environment is not Environment.test:
+            await chat_retention_task.start()
         services.register("tool_registry_service", tool_registry_service)
         services.register("agent_definition_registry_service", agent_definition_registry_service)
         services.register("capability_registry_service", capability_registry_service)
@@ -631,6 +749,8 @@ def register_startup_steps(
             GenericAgentService(
                 definitions=agent_definition_registry_service,
                 prompts=services.get("prompt_service", PromptService),
+                tools=services.get("tool_registry_service", ToolRegistryService),
+                data_dir=settings.data_dir,
             ),
         )
         services.register(
@@ -659,6 +779,7 @@ def register_startup_steps(
                 definitions=agent_definition_registry_service,
                 routing=services.get("model_routing_service", ModelRoutingService),
                 gateway=services.get("model_gateway_service", ModelGatewayService),
+                registry=services.get("model_registry_service", ModelRegistryService),
             ),
         )
         services.register("tool_approval_gate", tool_approval_gate)
@@ -668,6 +789,7 @@ def register_startup_steps(
         services.register("tool_audit_service", tool_audit_service)
         services.register("tool_verification_service", tool_verification_service)
         services.register("tool_recovery_service", tool_recovery_service)
+        services.register("tool_sensitive_grants", sensitive_grants)
         services.register("editor_command_hub", editor_command_hub)
         services.register("project_access_service", access_service)
         services.register("bridge_metrics", BridgeMetrics())
@@ -679,9 +801,19 @@ def register_startup_steps(
         cleanup = services.try_get("auth_cleanup")
         if isinstance(cleanup, AuthCleanupTask):
             await cleanup.stop()
+        chat_retention = services.try_get("chat_retention_task")
+        if isinstance(chat_retention, ChatRetentionTask):
+            await chat_retention.stop()
 
     async def _init_events() -> None:
         database = services.get("database", DatabaseService)
+        task_manager = BackgroundTaskManager(
+            logger=get_logger("backend.tasks"),
+            shutdown_timeout=5.0,
+        )
+        services.register("background_tasks", task_manager)
+        run_registry = AgentInstanceRunRegistry()
+        services.register("agent_run_registry", run_registry)
         registry = EventRegistry()
         bus = EventBus(registry)
         dispatcher = EventDispatcher(
@@ -727,6 +859,39 @@ def register_startup_steps(
                 tools=services.get("agent_tool_binding_service", AgentToolBindingService),
                 budget=services.get("agent_budget_manager", BudgetManager),
                 checkpoints=services.get("agent_checkpoint_service", AgentCheckpointService),
+            ),
+        )
+        services.register(
+            "agent_execution_runner",
+            AgentExecutionRunner(
+                loop_provider=lambda: services.get("agent_execution_loop"),
+                scheduler=services.get("agent_scheduler"),
+                task_manager=task_manager,
+                run_registry=run_registry,
+            ),
+        )
+        services.register(
+            "chat_agent_runner",
+            ChatAgentRunner(
+                chat=services.get("chat_service", ChatService),
+                projects=services.get("project_registry_service", ProjectRegistryService),
+                tasks=services.get("task_service", TaskService),
+                attempts=services.get("task_attempt_service", AttemptService),
+                generic=services.get("generic_agent_service", GenericAgentService),
+                instances=services.get("agent_instance_service", AgentInstanceService),
+                lifecycle=services.get("agent_lifecycle_service", AgentLifecycleService),
+                executions=services.get("agent_execution_service", AgentExecutionService),
+                loop=services.get("agent_execution_loop", AgentExecutionLoop),
+                events=services.get("agent_event_service", AgentEventService),
+                checkpoints=services.get("agent_checkpoint_service", AgentCheckpointService),
+                tools=services.get("agent_tool_binding_service", AgentToolBindingService),
+                approvals=services.get("tool_approval_gate", ToolApprovalGate),
+                approval_service=services.get("approval_service", ApprovalService),
+                changesets=services.get("changeset_service", ChangeSetService),
+                database=services.get("database", DatabaseService),
+                run_registry=run_registry,
+                task_manager=task_manager,
+                approval_mode=settings.agent_approval_mode,
             ),
         )
         services.register(
@@ -865,7 +1030,9 @@ def register_startup_steps(
                 projects=services.try_get("project_registry_service"),
             ),
         )
-        artifact_service = ArtifactRegistryService(database)
+        artifact_service = ArtifactRegistryService(
+            database, projects=services.try_get("project_registry_service")
+        )
         services.register("artifact_registry_service", artifact_service)
         services.register(
             "packaging_service",
@@ -878,7 +1045,12 @@ def register_startup_steps(
         )
         services.register(
             "smoke_test_service",
-            SmokeTestService(database, provenance=services.get("provenance_service")),
+            SmokeTestService(
+                database,
+                provenance=services.get("provenance_service"),
+                artifacts=artifact_service,
+                packages=services.get("packaging_service"),
+            ),
         )
         services.register(
             "release_candidate_service",
@@ -930,6 +1102,7 @@ def register_startup_steps(
                 builds=services.try_get("build_orchestrator"),
                 artifacts=services.try_get("artifact_registry_service"),
                 releases=services.try_get("release_manager_service"),
+                tasks=services.try_get("task_service"),
             ),
         )
         services.register(
@@ -947,12 +1120,30 @@ def register_startup_steps(
                 recovery=services.get("asset_recovery_service", AssetRecoveryService),
             ),
         )
+
         await dispatcher.start()
+        if settings.environment != "test":
+            runner = services.try_get("agent_execution_runner")
+            if isinstance(runner, AgentExecutionRunner):
+                runner.start()
+            # 启动时对有记录的 Agent 实例做一次恢复扫描（此前 recover_all 无生产调用）。
+            # 放在受管后台任务里执行，避免拖慢启动；失败只记录日志，不阻断启动。
+            start_agent_recovery_sweep(
+                task_manager=task_manager,
+                services=services,
+                logger=logger,
+            )
 
     async def _stop_events() -> None:
         dispatcher = services.try_get("event_dispatcher")
         if isinstance(dispatcher, EventDispatcher):
             await dispatcher.stop()
+        runner = services.try_get("agent_execution_runner")
+        if isinstance(runner, AgentExecutionRunner):
+            await runner.stop()
+        task_manager = services.try_get("background_tasks")
+        if isinstance(task_manager, BackgroundTaskManager):
+            await task_manager.shutdown(timeout=5.0)
 
     def _init_backup() -> None:
         backup = BackupService(
@@ -976,12 +1167,19 @@ def register_startup_steps(
                 "inbox": {"status": "OBSERVED", "pending": int(inbox or 0)},
             }
 
-        installation_service = InstallationService(database)
+        product_bundle_dir = str(Path(settings.data_dir) / "product" / "bundle")
+        installation_service = InstallationService(database, source_dir=product_bundle_dir)
         configuration_service = ProductConfigurationService(database)
         license_service = ProductLicenseService(database)
         diagnostics_service = DiagnosticsService(database, settings.data_dir)
-        update_service = UpdateService(database, secret_store=secret_store)
-        product_migration_service = ProductMigrationService(database, backup_provider=backup)
+        update_service = UpdateService(
+            database,
+            secret_store=secret_store,
+            package_dir=str(Path(settings.data_dir) / "updates"),
+        )
+        product_migration_service = ProductMigrationService(
+            database, backup_provider=backup, runner=_run_schema_upgrade
+        )
         recovery_service = RecoveryService(
             database, backup_provider=backup, state_probe=_state_probe
         )

@@ -84,7 +84,13 @@ class ToolApprovalGate:
 
     async def ensure_approved(self, approval_id: str, scope: ToolApprovalScope) -> ApprovalView:
         approval = await self._approvals.get(approval_id)
-        if approval.status == APPROVAL_EXPIRED:
+        expires_at: datetime | None = (
+            ensure_utc(approval.expires_at) if approval.expires_at else None
+        )
+        # 过期优先于状态判断：ttl 结束但尚未被清理的审批必须报告为已过期。
+        if approval.status == APPROVAL_EXPIRED or (
+            expires_at is not None and expires_at <= self._clock()
+        ):
             raise ApprovalExpired("工具审批已过期", details={"approval_id": approval_id})
         if approval.status == APPROVAL_PENDING:
             raise PermissionDenied(
@@ -94,11 +100,6 @@ class ToolApprovalGate:
             raise PermissionDenied(
                 "工具审批未通过", details={"approval_id": approval_id, "status": approval.status}
             )
-        expires_at: datetime | None = (
-            ensure_utc(approval.expires_at) if approval.expires_at else None
-        )
-        if expires_at is not None and expires_at <= self._clock():
-            raise ApprovalExpired("工具审批已过期", details={"approval_id": approval_id})
         if approval.project_id != scope.project_id:
             raise PermissionDenied(
                 "审批绑定的项目不一致",

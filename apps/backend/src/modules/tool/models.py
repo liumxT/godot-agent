@@ -29,6 +29,7 @@ TOOL_CATEGORIES = frozenset(
         "GODOT_EDITOR",
         "GODOT_RUNTIME",
         "FILE_SYSTEM",
+        "COMMAND",
         "CODE",
         "SCENE",
         "NODE",

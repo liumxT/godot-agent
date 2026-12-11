@@ -247,7 +247,10 @@ async def bench_backup_restore(root: Path) -> tuple[list[float], list[float], in
     settings = build_settings(root, "backup")
     database = DatabaseService(settings)
     await database.initialize()
-    await MigrationService(settings, database=database).run()
+    migration = MigrationService(settings, database=database)
+    await migration.run()
+    # 动态读取当前迁移头，避免硬编码历史迁移号在新增迁移后失效（TR-18.1）。
+    expected_revision = migration.head_revision()
     async with database.engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     async with database.session() as session, transaction(session):
@@ -271,7 +274,7 @@ async def bench_backup_restore(root: Path) -> tuple[list[float], list[float], in
 
         for _ in range(5):
             started = time.perf_counter()
-            await service.restore(info.path, expected_revision="000003")
+            await service.restore(info.path, expected_revision=expected_revision)
             restores.append((time.perf_counter() - started) * 1000)
         assert rows == DATASET_ROWS
     finally:

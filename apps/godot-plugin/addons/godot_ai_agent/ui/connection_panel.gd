@@ -7,6 +7,8 @@ extends PanelContainer
 
 signal connect_requested
 signal disconnect_requested
+signal model_key_submitted(api_key: String)
+signal agent_permission_changed(permission_ceiling: String)
 
 const STATE_TEXT := {
 	"DISCONNECTED": "未连接",
@@ -30,6 +32,12 @@ const ERROR_HINTS := {
 	"BACKEND_INCOMPATIBLE": "前后端版本不兼容，请升级插件或后端",
 	"BACKEND_UNREACHABLE": "后端地址不可达，请检查地址",
 	"CONTRACT_INVALID": "握手响应不符合契约，请检查版本",
+	"MODEL_AUTH_ERROR": "模型 Key 无效或已失效，请重新保存正确的 Key",
+	"MODEL_QUOTA_EXCEEDED": "模型账户余额不足，请充值后重试",
+	"MODEL_RATE_LIMITED": "模型调用过于频繁，请稍后重试",
+	"MODEL_CALL_FAILED": "模型调用失败，请检查 Key 与网络",
+	"MODEL_REQUEST_UNKNOWN": "模型结果未知，请先确认执行情况再重试",
+	"PROVIDER_NOT_CONFIGURED": "尚未配置模型 Key，请先保存 DeepSeek Key",
 	"4401": "认证失败，请重新登记客户端",
 	"4403": "权限不足，操作已拒绝",
 	"4408": "握手超时，请检查后端状态",
@@ -47,16 +55,22 @@ var _error_value: Label
 var _hint_value: Label
 var _connect_button: Button
 var _disconnect_button: Button
+var _model_key_input: LineEdit
+var _save_key_button: Button
+var _model_key_status: Label
+var _permission_select: OptionButton
+var _permission_status: Label
 var _ui_built := false
 
 
 func _init() -> void:
+	# 必须在加入 Dock 之前设置名称，Godot 用控件名作为标签标题
+	name = "Godot AI Agent 连接"
 	_ensure_ui()
 
 
 func _ready() -> void:
 	_ensure_ui()
-	name = "Godot AI Agent 连接"
 
 
 func _ensure_ui() -> void:
@@ -85,6 +99,46 @@ func _ensure_ui() -> void:
 	_lease_value = _add_row(box, "租约")
 	_error_value = _add_row(box, "错误")
 	_hint_value = _add_row(box, "提示")
+
+	box.add_child(HSeparator.new())
+	var key_title := Label.new()
+	key_title.text = "模型 Key"
+	key_title.add_theme_font_size_override("font_size", 13)
+	box.add_child(key_title)
+	var key_row := HBoxContainer.new()
+	_model_key_input = LineEdit.new()
+	_model_key_input.secret = true
+	_model_key_input.placeholder_text = "sk-...（DeepSeek）"
+	_model_key_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_model_key_input.text_submitted.connect(func(_value: String): _submit_model_key())
+	key_row.add_child(_model_key_input)
+	_save_key_button = Button.new()
+	_save_key_button.text = "保存"
+	_save_key_button.pressed.connect(_submit_model_key)
+	key_row.add_child(_save_key_button)
+	box.add_child(key_row)
+	_model_key_status = Label.new()
+	_model_key_status.text = ""
+	_model_key_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_model_key_status.modulate = Color(1, 1, 1, 0.6)
+	box.add_child(_model_key_status)
+
+	box.add_child(HSeparator.new())
+	var permission_title := Label.new()
+	permission_title.text = "Agent 权限"
+	permission_title.add_theme_font_size_override("font_size", 13)
+	box.add_child(permission_title)
+	_permission_select = OptionButton.new()
+	_permission_select.add_item("只读写文件（R2）", 0)
+	_permission_select.add_item("允许执行命令（R3）", 1)
+	_permission_select.add_item("完全放开（R4，自动批准）", 2)
+	_permission_select.item_selected.connect(_on_permission_selected)
+	box.add_child(_permission_select)
+	_permission_status = Label.new()
+	_permission_status.text = "连接后加载"
+	_permission_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_permission_status.modulate = Color(1, 1, 1, 0.6)
+	box.add_child(_permission_status)
 
 	var actions := HBoxContainer.new()
 	_connect_button = Button.new()
@@ -129,6 +183,11 @@ func render(status: Dictionary) -> void:
 	var connected := connection == "CONNECTED"
 	_set_button(_connect_button, not connected)
 	_set_button(_disconnect_button, connection != "DISCONNECTED")
+	_set_button(_save_key_button, connected)
+	if is_instance_valid(_model_key_input):
+		_model_key_input.editable = connected
+	if is_instance_valid(_permission_select):
+		_permission_select.disabled = not connected
 
 
 func state_text() -> String:
@@ -163,6 +222,79 @@ func press_connect() -> void:
 func press_disconnect() -> void:
 	if is_instance_valid(_disconnect_button):
 		_disconnect_button.pressed.emit()
+
+
+func set_model_key_text(value: String) -> void:
+	if is_instance_valid(_model_key_input):
+		_model_key_input.text = value
+
+
+func model_key_secret() -> bool:
+	return is_instance_valid(_model_key_input) and _model_key_input.secret
+
+
+func is_model_key_enabled() -> bool:
+	return is_instance_valid(_save_key_button) and not _save_key_button.disabled
+
+
+func press_save_model_key() -> void:
+	if is_instance_valid(_save_key_button):
+		_save_key_button.pressed.emit()
+
+
+func clear_model_key_input() -> void:
+	set_model_key_text("")
+
+
+func set_model_key_status(text: String) -> void:
+	if is_instance_valid(_model_key_status):
+		_model_key_status.text = text
+
+
+func model_key_status_text() -> String:
+	return str(_model_key_status.text) if is_instance_valid(_model_key_status) else ""
+
+
+func _submit_model_key() -> void:
+	if not is_instance_valid(_model_key_input):
+		return
+	var api_key := _model_key_input.text.strip_edges()
+	if api_key.is_empty():
+		set_model_key_status("请输入模型 Key。")
+		return
+	model_key_submitted.emit(api_key)
+
+
+func set_agent_permission(ceiling: String, status_text: String = "") -> void:
+	if is_instance_valid(_permission_select):
+		_permission_select.select(0 if ceiling == "R2" else 1 if ceiling == "R3" else 2)
+	if not status_text.is_empty():
+		set_agent_permission_status(status_text)
+
+
+func agent_permission_value() -> String:
+	if is_instance_valid(_permission_select) and _permission_select.selected == 0:
+		return "R2"
+	if is_instance_valid(_permission_select) and _permission_select.selected == 1:
+		return "R3"
+	return "R4"
+
+
+func is_agent_permission_enabled() -> bool:
+	return is_instance_valid(_permission_select) and not _permission_select.disabled
+
+
+func set_agent_permission_status(text: String) -> void:
+	if is_instance_valid(_permission_status):
+		_permission_status.text = text
+
+
+func agent_permission_status_text() -> String:
+	return str(_permission_status.text) if is_instance_valid(_permission_status) else ""
+
+
+func _on_permission_selected(index: int) -> void:
+	agent_permission_changed.emit("R2" if index == 0 else "R3" if index == 1 else "R4")
 
 
 func _state_text(connection: String) -> String:

@@ -68,7 +68,9 @@ def _migrate(exe: Path, workdir: Path, port: int) -> dict[str, object]:
     try:
         tables = {
             row[0]
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
         }
     finally:
         connection.close()
@@ -87,6 +89,8 @@ def _stop(process: subprocess.Popen[str]) -> None:
             capture_output=True,
             check=False,
         )
+        # onefile 子进程释放日志文件句柄存在延迟，留出收尾时间。
+        time.sleep(1.0)
     else:
         process.terminate()
     try:
@@ -96,11 +100,14 @@ def _stop(process: subprocess.Popen[str]) -> None:
 
 
 def _health(exe: Path, workdir: Path, port: int) -> tuple[int, dict[str, object]]:
+    # 输出必须落盘：onefile 后端启动日志较多，管道缓冲区写满会阻塞子进程启动。
+    log_path = workdir / "backend.log"
+    log_handle = log_path.open("w", encoding="utf-8", errors="replace")
     process = subprocess.Popen(
         [str(exe)],
         cwd=workdir,
         env=_env(workdir, port),
-        stdout=subprocess.PIPE,
+        stdout=log_handle,
         stderr=subprocess.STDOUT,
         text=True,
     )
@@ -110,20 +117,24 @@ def _health(exe: Path, workdir: Path, port: int) -> tuple[int, dict[str, object]
         deadline = started + HEALTH_TIMEOUT
         while time.perf_counter() < deadline:
             if process.poll() is not None:
-                output = process.stdout.read() if process.stdout else ""
-                raise SystemExit(f"process exited early: {process.returncode}\n{output}")
+                log_handle.flush()
+                output = log_path.read_text(encoding="utf-8", errors="replace")
+                raise SystemExit(
+                    f"process exited early: {process.returncode}\n{output}"
+                )
             try:
-                with urllib.request.urlopen(url, timeout=1) as response:
+                with urllib.request.urlopen(url, timeout=3) as response:
                     payload = json.loads(response.read().decode("utf-8"))
-                if payload.get("status") != "ok":
+                if payload.get("status") not in {"ok", "HEALTHY"}:
                     raise SystemExit(f"unexpected health payload: {payload}")
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 return elapsed_ms, payload
-            except (urllib.error.URLError, ConnectionError):
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
                 time.sleep(0.2)
         raise SystemExit("health check timed out")
     finally:
         _stop(process)
+        log_handle.close()
 
 
 def main() -> int:
@@ -135,7 +146,9 @@ def main() -> int:
     if not exe.is_file():
         raise SystemExit(f"executable not found: {exe}")
 
-    with tempfile.TemporaryDirectory(prefix="godot-ai-smoke-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="godot-ai-smoke-", ignore_cleanup_errors=True
+    ) as tmp:
         workdir = Path(tmp)
         migration = _migrate(exe, workdir, port)
         elapsed_ms, payload = _health(exe, workdir, port)

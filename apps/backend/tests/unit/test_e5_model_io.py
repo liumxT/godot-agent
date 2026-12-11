@@ -75,6 +75,18 @@ def test_message_rules_require_tool_call_id_and_content() -> None:
     assert tool.tool_call_id == "call_1"
 
 
+def test_tool_call_normalizes_dotted_product_tool_name() -> None:
+    """Provider 原样回显 file.delete 等带点工具名时，归一为下划线别名而非整轮失败。"""
+
+    call = ToolCall(call_id="call_1", name="file.delete", arguments={"path": "res://a.gd"})
+    assert call.name == "file_delete"
+
+
+def test_tool_call_rejects_unnormalizable_tool_name() -> None:
+    with pytest.raises(ValidationFailed):
+        ToolCall(call_id="call_1", name="1 delete file", arguments={})
+
+
 def test_invocation_rejects_duplicate_tools_and_oversized_requests() -> None:
     tool = ToolDefinition(
         name="read_file",

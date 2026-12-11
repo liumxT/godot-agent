@@ -56,7 +56,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     install_exception_handlers(app)
     # 后添加者位于外层：大小限制 → 超时 → 请求上下文 → 路由。
-    app.add_middleware(RequestTimeoutMiddleware, timeout_seconds=resolved.request_timeout_seconds)
+    app.add_middleware(
+        RequestTimeoutMiddleware,
+        timeout_seconds=resolved.request_timeout_seconds,
+        excluded_prefixes=("/api/v1/chat/",),
+    )
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=resolved.request_max_body_bytes)
     app.include_router(health_router)
     app.include_router(diagnostics_router)

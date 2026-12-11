@@ -194,6 +194,10 @@ class MigrationService:
             await self.verify_checksums()
             return MigrationRun(before, before, head, None, ())
 
+        # 产品降级：库版本不在当前脚本链中。必须在备份/升级前阻断，
+        # 否则 alembic 会以 “Can't locate revision” 失败并被误判为升级失败。
+        self._reject_unknown_revision(before, head)
+
         backup_path = await self._backup()
 
         try:
@@ -372,6 +376,24 @@ class MigrationService:
                 )
             )
             return {row.revision: row.checksum for row in result}
+
+    def _reject_unknown_revision(self, current: str | None, head: str | None) -> None:
+        """库版本高于当前产品脚本链（降级启动）时阻断，且不创建备份。"""
+
+        if current is None:
+            return
+        known = {script.revision for script in self._ordered_scripts(head)}
+        if current in known:
+            return
+        raise MigrationError(
+            "数据库 Schema 版本高于当前产品支持版本，已拒绝降级启动",
+            details={
+                "current": current,
+                "head": head or "",
+                "reason": "SCHEMA_DOWNGRADE_BLOCKED",
+            },
+            code="SCHEMA_DOWNGRADE_BLOCKED",
+        )
 
     def _ordered_scripts(self, head: str | None) -> list[Script]:
         if head is None:

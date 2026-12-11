@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -12,9 +13,11 @@ from app.api.deps import authorize_project_action, enforce_rate_limit, require_a
 from app.schemas.access import PROJECT_ID_PATTERN
 from core.security.principal import ACTION_E5_TOOL_MANAGE, ACTION_E5_TOOL_READ
 from core.security.tokens import isoformat
+from modules.project_registry.service import ProjectRegistryService
 from modules.tool.audit import ToolAuditService
 from modules.tool.execution import ToolExecutionService, ToolExecutionView
 from modules.tool.registry import ToolRegistryService, ToolView
+from modules.tool.sandbox import CommandPolicy, PathSandbox, SandboxViolation
 
 router = APIRouter(
     tags=["tools"],
@@ -33,6 +36,14 @@ _ERRORS = {
 
 class CancelExecutionRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=512)
+
+
+class CommandCheckRequest(BaseModel):
+    command: str = Field(min_length=1, max_length=2048)
+
+
+class PathCheckRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
 
 
 def _tools(request: Request) -> ToolRegistryService:
@@ -212,6 +223,56 @@ async def cancel_execution(
         reason=payload.reason if payload else None,
     )
     return _format_execution(view)
+
+
+@router.post(
+    "/tools/policy/command",
+    summary="试运行命令策略",
+    description="仅评估命令是否命中白名单/黑名单，不执行命令。",
+    responses=_ERRORS,
+)
+async def check_command_policy(
+    request: Request,
+    payload: CommandCheckRequest,
+    project_id: str = Query(..., pattern=PROJECT_ID_PATTERN),
+) -> dict:
+    await authorize_project_action(request, project_id, ACTION_E5_TOOL_READ)
+    decision = CommandPolicy().evaluate(payload.command)
+    return {
+        "allowed": decision.allowed,
+        "argv": list(decision.argv),
+        "reason": decision.reason,
+        "matched_rule": decision.matched_rule,
+    }
+
+
+@router.post(
+    "/tools/policy/path",
+    summary="试运行路径沙箱",
+    description="仅评估路径是否位于项目根内、是否属于敏感文件，不读取文件。",
+    responses=_ERRORS,
+)
+async def check_path_policy(
+    request: Request,
+    payload: PathCheckRequest,
+    project_id: str = Query(..., pattern=PROJECT_ID_PATTERN),
+) -> dict:
+    await authorize_project_action(request, project_id, ACTION_E5_TOOL_READ)
+    projects = request.app.state.services.get("project_registry_service", ProjectRegistryService)
+    project = await projects.get(project_id)
+    sandbox = PathSandbox(Path(project.project_root))
+    try:
+        resolved = sandbox.resolve(payload.path, check_sensitive=False)
+    except SandboxViolation as exc:
+        return {"allowed": False, "relative_path": None, "sensitive": False, "reason": str(exc)}
+    relative = sandbox.relative(resolved)
+    reason = sandbox.sensitive_reason(relative)
+    return {
+        "allowed": reason is None,
+        "relative_path": relative,
+        "sensitive": reason is not None,
+        "reason": reason or "允许访问",
+    }
 
 
 @router.get(

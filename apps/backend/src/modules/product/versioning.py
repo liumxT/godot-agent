@@ -51,7 +51,7 @@ COMPONENTS: tuple[ProductComponent, ...] = (
         notes="插件版本独立演进，协议版本必须为 1.x",
     ),
     ProductComponent("api_protocol", "HTTP/WebSocket Protocol", "CONTRACT", "1.0.0", "1.0.0"),
-    ProductComponent("database_schema", "Database Schema", "DATA", "000033", "000033"),
+    ProductComponent("database_schema", "Database Schema", "DATA", "000035", "000035"),
     ProductComponent(
         "agent_definition_schema", "Agent Definition Schema", "CONTRACT", "1.0.0", "1.0.0"
     ),

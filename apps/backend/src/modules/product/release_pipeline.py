@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -47,6 +48,20 @@ REQUIRED_EVIDENCE = (
     "security_scan",
     "rollback_drill",
 )
+
+_PACKAGE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def evidence_problem(value: Any) -> str | None:
+    """证据必须可追溯：结构化记录需带 hash/reference，或为真实引用字符串。"""
+
+    if isinstance(value, Mapping):
+        if str(value.get("hash", "")).strip() or str(value.get("reference", "")).strip():
+            return None
+        return "证据缺少 hash/reference"
+    if isinstance(value, str) and value.strip():
+        return None
+    return "证据必须为可追溯记录（不接受布尔自报）"
 
 
 def _now() -> datetime:
@@ -120,11 +135,25 @@ class ProductReleaseService:
             raise ValidationFailed("组件版本不能为空", details={"components": missing_components})
         if signature_status not in {"SIGNED", "UNSIGNED", "INVALID"}:
             raise ValidationFailed("未知的签名状态", details={})
+        if not _PACKAGE_HASH_RE.match(package_hash or ""):
+            raise ValidationFailed(
+                "发布包哈希必须为 sha256:<64位小写十六进制>", details={"package_hash": package_hash}
+            )
         missing_evidence = [key for key in REQUIRED_EVIDENCE if not evidence.get(key)]
         if missing_evidence:
             raise ValidationFailed(
                 "发布缺少测试或验收证据",
                 details={"missing": missing_evidence},
+            )
+        invalid_evidence = {
+            key: problem
+            for key in REQUIRED_EVIDENCE
+            if (problem := evidence_problem(evidence[key])) is not None
+        }
+        if invalid_evidence:
+            raise ValidationFailed(
+                "发布证据不可追溯，不能仅凭自报通过",
+                details={"invalid": invalid_evidence},
             )
         sbom = build_sbom()
         now = _now()

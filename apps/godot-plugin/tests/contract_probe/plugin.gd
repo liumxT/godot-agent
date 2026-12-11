@@ -81,6 +81,16 @@ func _validate(schema: String, sample: Variant) -> Array:
 			return Validator.validate_bridge_snapshot(sample)
 		"bridge/runtime.schema.json":
 			return Validator.validate_bridge_runtime(sample)
+		"chat/session.schema.json":
+			return Validator.validate_chat_session(sample)
+		"chat/message.schema.json":
+			return Validator.validate_chat_message(sample)
+		"chat/stream-event.schema.json":
+			return Validator.validate_chat_stream_event(sample)
+		"chat/approval.schema.json":
+			return Validator.validate_chat_approval(sample)
+		"chat/request.schema.json":
+			return Validator.validate_chat_request(sample)
 		_:
 			return ["unknown schema: %s" % schema]
 

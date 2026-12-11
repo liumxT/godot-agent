@@ -38,6 +38,7 @@ from core.security.tokens import (
     secret_name,
     utcnow,
 )
+from core.tasks import TaskState
 from infrastructure.database.service import DatabaseService
 from infrastructure.database.transaction import transaction
 from infrastructure.security.challenge import (
@@ -524,21 +525,36 @@ class AuthCleanupTask:
         self._interval = interval_seconds
         self._task: asyncio.Task[None] | None = None
         self._logger = get_logger("backend.auth")
+        self._started = False
+
+    @property
+    def task_state(self) -> TaskState:
+        """存活状态；启动过但引用丢失时必须视为不可判定。"""
+
+        if self._task is not None:
+            return TaskState.STOPPED if self._task.done() else TaskState.RUNNING
+        return TaskState.LOST if self._started else TaskState.NOT_STARTED
 
     async def start(self) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._run())
+            self._started = True
 
     async def stop(self) -> None:
         task = self._task
-        self._task = None
         if task is None:
+            self._started = False
             return
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
+        finally:
+            # 仅在任务确实终止后清除唯一可观测引用；stop 被取消时保留引用。
+            if task.done():
+                self._task = None
+                self._started = False
 
     async def _run(self) -> None:
         while True:

@@ -7,8 +7,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from bootstrap.application import create_app
 from config.settings import load_settings
+from core.errors import ValidationFailed
 from modules.access.service import ProjectAccessService
 from modules.agent_runtime.budget import BudgetManager
 from modules.agent_runtime.checkpoint import CheckpointService
@@ -16,7 +19,9 @@ from modules.agent_runtime.context_binding import AgentContextBindingService
 from modules.agent_runtime.events import AgentEventService
 from modules.agent_runtime.execution import AgentExecutionService
 from modules.agent_runtime.generic import (
+    GENERIC_AGENT_BUDGET,
     GENERIC_AGENT_NAME,
+    GENERIC_AGENT_PROMPT,
     GENERIC_AGENT_TOOLS,
     GenericAgentService,
 )
@@ -32,6 +37,7 @@ from modules.model_gateway.registry import CapabilitySetting, ModelRegistryServi
 from modules.model_gateway.routing import ModelRoutingService
 from modules.model_gateway.schemas import ModelResponse
 from modules.project_registry.service import ProjectRegistryService
+from modules.prompt.service import PromptService
 from modules.session.service import SessionService
 from modules.task.service import AttemptService, TaskService
 from modules.tool.registry import ToolRegistryService
@@ -150,6 +156,13 @@ async def test_generic_agent_is_idempotent_and_completes_task(tmp_path: Path) ->
                 ),
                 json.dumps(
                     {
+                        # 旧版本这里会因缺少 objective 直接判为非法 Action。
+                        "action": "UPDATE_PLAN",
+                        "steps": [{"type": "TOOL_EXECUTION", "description": "读取 player.gd"}],
+                    }
+                ),
+                json.dumps(
+                    {
                         "action": "EXECUTE_TOOL",
                         "tool": "file.read",
                         "input": {"path": "src/player.gd"},
@@ -177,10 +190,138 @@ async def test_generic_agent_is_idempotent_and_completes_task(tmp_path: Path) ->
         )
         result = await loop.run(instance.instance_id)
         assert result.status == "COMPLETED", result
-        assert result.iterations == 3
+        assert result.iterations == 4
 
         latest = await services.get(
             "agent_execution_service", AgentExecutionService
         ).latest_for_instance(instance.instance_id)
         assert latest is not None
         assert latest.status == "COMPLETED"
+
+        plans = await services.get("agent_planning_service", PlanningService).list_plans(
+            latest.execution_id
+        )
+        assert len(plans) == 2
+        # UPDATE_PLAN 省略 objective 时沿用上一版计划目标。
+        assert plans[-1].objective == "读取并总结玩家脚本"
+        # 旧计划未终止的 Step 必须跳过，否则会一直阻塞 Execution 完成。
+        assert {step.status for step in plans[0].steps} == {"SKIPPED"}
+
+
+async def test_generic_agent_syncs_upgraded_budget(tmp_path: Path) -> None:
+    """旧安装的 Definition 仍带旧预算时，启动迁移应重新发布为新预算。"""
+
+    async with _running(tmp_path) as app:
+        definitions = _service(app, "agent_definition_registry_service", DefinitionRegistryService)
+        generic = _service(app, "generic_agent_service", GenericAgentService)
+        definition = await generic.ensure()
+        await definitions.update(
+            definition.definition_id,
+            budget={
+                "max_iterations": 30,
+                "max_model_calls": 40,
+                "max_tool_calls": 60,
+                "max_input_tokens": 200000,
+                "max_output_tokens": 20000,
+                "max_execution_seconds": 1800,
+                "on_exceed": "PAUSE",
+            },
+            allow_published=True,
+        )
+        await definitions.publish(definition.definition_id)
+
+        upgraded = await generic.ensure()
+
+        assert "token_checkpoint_interval" not in upgraded.budget
+        assert "max_input_tokens" not in upgraded.budget
+        assert upgraded.budget["max_tool_calls"] == GENERIC_AGENT_BUDGET["max_tool_calls"]
+        assert upgraded.current_version != definition.current_version
+
+
+async def test_generic_agent_upgrades_outdated_tool_whitelist(tmp_path: Path) -> None:
+    """旧安装的定义缺少新增内置工具时，启动迁移应补全白名单。"""
+
+    async with _running(tmp_path) as app:
+        definitions = _service(app, "agent_definition_registry_service", DefinitionRegistryService)
+        tools = _service(app, "tool_registry_service", ToolRegistryService)
+        generic = _service(app, "generic_agent_service", GenericAgentService)
+        definition = await generic.ensure()
+
+        resolved = [await tools.get(tool_id) for tool_id in definition.tool_whitelist]
+        legacy = tuple(tool.tool_id for tool in resolved if tool.name != "file.delete")
+        await definitions.update(
+            definition.definition_id,
+            tool_whitelist=legacy,
+            allow_published=True,
+        )
+        await definitions.publish(definition.definition_id)
+
+        upgraded = await generic.ensure()
+
+        names = {(await tools.get(tool_id)).name for tool_id in upgraded.tool_whitelist}
+        assert "file.delete" in names
+        assert upgraded.current_version != definition.current_version
+
+
+async def test_generic_agent_repairs_stale_draft_prompt(tmp_path: Path) -> None:
+    async with _running(tmp_path) as app:
+        prompts = _service(app, "prompt_service", PromptService)
+        generic = _service(app, "generic_agent_service", GenericAgentService)
+        definition = await generic.ensure()
+
+        stale = await prompts.get_version("generic_agent_prompt", definition.prompt_version)
+        await prompts.replace_draft(
+            stale.prompt_id,
+            content="你是 Godot AI Agent 的内置通用 Agent。旧版提示词没有输出协议。",
+        )
+
+        repaired = await generic.ensure()
+
+        prompt = await prompts.get_version("generic_agent_prompt", definition.prompt_version)
+        assert prompt.content == GENERIC_AGENT_PROMPT
+        assert "json" in prompt.content.lower()
+        assert repaired.definition_id == definition.definition_id
+        assert repaired.current_version == definition.current_version
+
+
+async def test_generic_agent_permission_ceiling_can_be_switched(tmp_path: Path) -> None:
+    async with _running(tmp_path) as app:
+        definitions = _service(app, "agent_definition_registry_service", DefinitionRegistryService)
+        tools = _service(app, "tool_registry_service", ToolRegistryService)
+        prompts = _service(app, "prompt_service", PromptService)
+        generic = _service(app, "generic_agent_service", GenericAgentService)
+
+        baseline = await generic.ensure()
+        assert baseline.permission_ceiling == "R3"
+
+        r2 = await generic.set_permission_ceiling("R2")
+        assert r2.permission_ceiling == "R2"
+        r2_names = {(await tools.get(tool_id)).name for tool_id in r2.tool_whitelist}
+        assert "project.run_command" not in r2_names
+        assert r2.current_version != baseline.current_version
+
+        preferences = json.loads((tmp_path / "agent_preferences.json").read_text(encoding="utf-8"))
+        assert preferences["permission_ceiling"] == "R2"
+
+        restarted = GenericAgentService(
+            definitions=definitions,
+            prompts=prompts,
+            data_dir=tmp_path,
+        )
+        assert restarted.current_ceiling() == "R2"
+        again = await restarted.ensure()
+        assert again.permission_ceiling == "R2"
+        assert again.current_version == r2.current_version
+
+        r3 = await restarted.set_permission_ceiling("R3")
+        assert r3.permission_ceiling == "R3"
+        r3_names = {(await tools.get(tool_id)).name for tool_id in r3.tool_whitelist}
+        assert "project.run_command" in r3_names
+
+        r4 = await restarted.set_permission_ceiling("R4")
+        assert r4.permission_ceiling == "R4"
+        r4_names = {(await tools.get(tool_id)).name for tool_id in r4.tool_whitelist}
+        assert "project.run_command" in r4_names
+
+        with pytest.raises(ValidationFailed):
+            await generic.set_permission_ceiling("R1")

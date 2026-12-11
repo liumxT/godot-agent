@@ -79,6 +79,8 @@ STREAM_EVENT_TYPES = frozenset(
 )
 
 _TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]{0,63}$")
+# 产品工具名带点（如 file.delete），Provider 可能原样回显，需归一为下划线别名。
+_TOOL_NAME_INVALID_CHARS = re.compile(r"[^A-Za-z0-9_\-]")
 _IMAGE_MAX_BYTES = 20 * 1024 * 1024
 
 
@@ -128,7 +130,10 @@ class ToolCall:
         if not self.call_id:
             raise ValidationFailed("工具调用缺少 call_id")
         if not _TOOL_NAME_PATTERN.match(self.name or ""):
-            raise ValidationFailed("工具名称非法", details={"name": self.name})
+            normalized = _TOOL_NAME_INVALID_CHARS.sub("_", (self.name or "").strip())[:64]
+            if not _TOOL_NAME_PATTERN.match(normalized):
+                raise ValidationFailed("工具名称非法", details={"name": self.name})
+            object.__setattr__(self, "name", normalized)
         if not isinstance(self.arguments, Mapping):
             raise ValidationFailed("工具调用参数必须是对象", details={"name": self.name})
 

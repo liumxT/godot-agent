@@ -170,8 +170,8 @@ async def test_candidate_ready_after_passing_smoke(tmp_path: Path) -> None:
             artifact_id=artifact.artifact_id,
             release_candidate_id=candidate.release_candidate_id,
             checks=[
-                {"name": "launch", "status": "PASSED"},
-                {"name": "screenshot", "status": "PASSED"},
+                {"name": "launch", "status": "PASSED", "evidence_reference": "ev-launch"},
+                {"name": "screenshot", "status": "PASSED", "evidence_reference": "ev-screenshot"},
             ],
         )
         assert smoke.status == "PASSED"

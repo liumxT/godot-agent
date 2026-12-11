@@ -172,6 +172,29 @@ async def test_retry_limit_stops_dispatch(database: DatabaseService) -> None:
     assert row.retry_count == 1
 
 
+async def test_delivery_exception_does_not_leave_message_publishing(
+    database: DatabaseService,
+) -> None:
+    """投递阶段抛异常时，消息必须落为 failed，而不是永远停在 publishing。"""
+
+    event = Event.create("task.created", {})
+    registry = EventRegistry()
+    await _add_event(database, event)
+    dispatcher = EventDispatcher(database, registry)
+
+    async def boom(_event: Event) -> tuple[list[str], int]:
+        raise RuntimeError("inbox exploded")
+
+    dispatcher._deliver = boom  # type: ignore[method-assign]
+
+    report = await dispatcher.dispatch_once()
+
+    assert report.failed == 1
+    row = await _outbox_row(database, event.event_id)
+    assert row.status == "failed"
+    assert "inbox exploded" in row.last_error
+
+
 async def test_inbox_prevents_duplicate_consumer_call(database: DatabaseService) -> None:
     event = Event.create("task.created", {})
     registry = EventRegistry()

@@ -1,10 +1,10 @@
 # 技术决策记录（ADR）索引 — E0-T02 交付物
 
 > 本目录为 E0-T02「技术栈和运行环境确定」的交付物。
-> 命名与位置遵循 [E0.md](../../完整开发计划细分/E0.md) 的约定 `docs/06-decisions/`
-> （[实施蓝图.md](../../实施蓝图.md) 第二十五部分使用 `docs/adr/`，以本目录为准，后续如需统一再迁移）。
+> 命名与位置遵循 [E0.md](../00-project/plans/E0.md) 的约定 `docs/06-decisions/`
+> （[实施蓝图.md](../02-architecture/implementation-blueprint.md) 第二十五部分使用 `docs/adr/`，以本目录为准，后续如需统一再迁移）。
 >
-> 最后更新：2026-11-17
+> 最后更新：2026-12-11
 
 ## 1. ADR 状态
 
@@ -17,6 +17,7 @@
 | [ADR-005](ADR-005-local-communication.md) | 本地通信 | WebSocket 主通道 + HTTP 健康检查，仅回环 | Accepted |
 | [ADR-006](ADR-006-testing-framework.md) | 测试框架 | pytest + httpx + jsonschema + Godot headless 探针 | Accepted |
 | [ADR-007](ADR-007-packaging.md) | Backend 打包与分发 | PyInstaller onedir 为主，onefile 为便携备选 | Accepted |
+| [ADR-008](ADR-008-update-signing.md) | 更新包签名与密钥轮换 | 短期保留 HMAC-SHA256 并明确边界与豁免，公共分发前切换 Ed25519 | Accepted |
 
 ## 2. 技术栈清单
 
@@ -118,5 +119,5 @@ if ($userPath -notlike '*\Git\cmd*') {
 
 ## 5. 相关文档
 
-- [完整开发计划细分/E0.md](../../完整开发计划细分/E0.md)（T02 要求、目录、DoD）
-- [实施蓝图.md](../../实施蓝图.md)（§2 架构、§25 ADR 清单）
+- [阶段计划 E0.md](../00-project/plans/E0.md)（T02 要求、目录、DoD）
+- [实施蓝图.md](../02-architecture/implementation-blueprint.md)（§2 架构、§25 ADR 清单）

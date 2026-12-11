@@ -480,6 +480,9 @@ class TaskService:
                     details={"task_id": task_id},
                 )
             previous = entity.status
+            # 重复提交（插件断线重发）落到同一状态时不得再产生事件与副作用。
+            if target == previous:
+                return _task_view(entity)
             self._apply_transition(entity, target, now)
             await self._events.append(
                 session,
@@ -790,6 +793,8 @@ class AttemptService:
             entity = await repository.get(attempt_id)
             if entity is None:
                 raise NotFoundError("Attempt 不存在", details={"attempt_id": attempt_id})
+            if target == entity.status:
+                return _attempt_view(entity)
             self._apply_transition(entity, target, now)
             if target == ATTEMPT_STARTING and entity.started_at is None:
                 entity.started_at = now

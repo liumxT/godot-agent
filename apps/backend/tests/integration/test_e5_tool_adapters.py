@@ -207,7 +207,113 @@ async def test_file_adapter_write_verify_patch_move_delete(tmp_path: Path) -> No
         assert not (root / "scripts" / "hero.gd").exists()
 
 
-async def test_godot_adapter_requires_connection_and_parses_response(tmp_path: Path) -> None:
+async def test_file_read_supports_pagination(tmp_path: Path) -> None:
+    root = _project_root(tmp_path)
+    body = "".join(f"line_{index}\n" for index in range(800))
+    (root / "big.gd").write_text(body, encoding="utf-8", newline="")
+    stored = (root / "big.gd").read_bytes().decode("utf-8")
+    async with _running(tmp_path) as app:
+        project = await _register_project(app, root)
+        adapter = FileToolAdapter(
+            app.state.services.get("project_registry_service", ProjectRegistryService)
+        )
+
+        async def call(tool: str, data: dict):
+            return await adapter.execute(_context(project.project_id, tool, data))
+
+        first = await call("file.read", {"path": "big.gd", "limit": 4000})
+        assert first.status == "SUCCEEDED"
+        assert first.output["total_chars"] == len(stored)
+        assert first.output["has_more"] is True
+        assert len(first.output["content"]) == 4000
+
+        second = await call("file.read", {"path": "big.gd", "offset": first.output["next_offset"]})
+        assert second.output["content"] == stored[4000:]
+        assert second.output["has_more"] is False
+        assert second.output["next_offset"] is None
+
+
+async def test_file_adapter_rejects_invalid_text_resource(tmp_path: Path) -> None:
+    root = _project_root(tmp_path)
+    async with _running(tmp_path) as app:
+        project = await _register_project(app, root)
+        adapter = FileToolAdapter(
+            app.state.services.get("project_registry_service", ProjectRegistryService)
+        )
+
+        async def call(tool: str, data: dict):
+            return await adapter.execute(_context(project.project_id, tool, data))
+
+        broken_scene = (
+            '[gd_scene format=3]\n\n[node name="Bobber" type="Node2D" groups=["bobber"]\n'
+        )
+        rejected = await call("file.write", {"path": "scenes/bobber.tscn", "content": broken_scene})
+        assert rejected.status == "FAILED"
+        assert rejected.error_code == "FILE_INVALID_CONTENT"
+        assert not (root / "scenes" / "bobber.tscn").exists()
+
+        created = await call(
+            "file.create",
+            {"path": "scenes/bobber.tscn", "content": "[gd_scene format=3]\n"},
+        )
+        assert created.status == "SUCCEEDED"
+
+        bad_patch = await call(
+            "file.patch",
+            {
+                "path": "scenes/bobber.tscn",
+                "old_text": "[gd_scene format=3]",
+                "new_text": "[gd_scene format=3",
+            },
+        )
+        assert bad_patch.error_code == "FILE_INVALID_CONTENT"
+        assert (root / "scenes" / "bobber.tscn").read_text(encoding="utf-8") == (
+            "[gd_scene format=3]\n"
+        )
+
+        ok_patch = await call(
+            "file.patch",
+            {
+                "path": "scenes/bobber.tscn",
+                "old_text": "format=3",
+                "new_text": "format=3 load_steps=1",
+            },
+        )
+        assert ok_patch.status == "SUCCEEDED"
+
+
+async def test_file_adapter_patch_rejects_binary_and_invalid_count(tmp_path: Path) -> None:
+    root = _project_root(tmp_path)
+    async with _running(tmp_path) as app:
+        project = await _register_project(app, root)
+        adapter = FileToolAdapter(
+            app.state.services.get("project_registry_service", ProjectRegistryService)
+        )
+
+        async def call(tool: str, data: dict):
+            return await adapter.execute(_context(project.project_id, tool, data))
+
+        (root / "asset.bin").write_bytes(b"\xff\xfe\x00")
+        binary = await call("file.patch", {"path": "asset.bin", "old_text": "a", "new_text": "b"})
+        assert binary.error_code == "FILE_BINARY_NOT_SUPPORTED"
+
+        created = await call("file.create", {"path": "src/a.gd", "content": "extends Node\n"})
+        assert created.status == "SUCCEEDED"
+        bad_count = await call(
+            "file.patch",
+            {
+                "path": "src/a.gd",
+                "old_text": "extends",
+                "new_text": "extends",
+                "expected_replacements": "many",
+            },
+        )
+        assert bad_count.error_code == "FILE_OPERATION_FAILED"
+
+
+async def test_godot_adapter_requires_connection_and_parses_response(
+    tmp_path: Path,
+) -> None:
     async with _running(tmp_path) as app:
         project = await _register_project(app, _project_root(tmp_path))
 
@@ -447,3 +553,77 @@ async def test_model_api_lists_and_registers_provider(tmp_path: Path) -> None:
         )
         assert providers.status_code == 200
         assert providers.json()["items"][0]["provider_id"] == body["provider_id"]
+
+
+async def test_provider_credential_can_be_updated(tmp_path: Path) -> None:
+    async with _running_client(tmp_path) as (app, client):
+        root = _project_root(tmp_path)
+        token = await _admin_session(app, client)
+        headers = _bearer(token)
+        created = await client.post(
+            "/api/v1/projects",
+            json={"project_root": str(root), "name": "E5 Credential"},
+            headers=headers,
+        )
+        project_id = created.json()["project_id"]
+        provider = await client.post(
+            "/api/v1/providers",
+            json={
+                "project_id": project_id,
+                "name": "OpenAI",
+                "provider_type": "OPENAI",
+                "endpoint": "https://api.openai.com/v1",
+                "credential_ref": "e5_test_key",
+                "api_key": "sk-old",
+            },
+            headers=headers,
+        )
+        assert provider.status_code == 200, provider.text
+        provider_id = provider.json()["provider_id"]
+
+        updated = await client.put(
+            "/api/v1/providers/credential",
+            json={
+                "project_id": project_id,
+                "provider_name": "OpenAI",
+                "api_key": "sk-new",
+            },
+            headers=headers,
+        )
+        assert updated.status_code == 200, updated.text
+        body = updated.json()
+        assert body["provider_id"] == provider_id
+        assert body["credential_ref"] == "e5_test_key"
+        assert body["configured"] is True
+        assert body["verified"] == "SKIPPED"
+        assert body["source"] == "STORE"
+        assert body["masked_key"] == "****-new"
+        assert "sk-new" not in updated.text
+
+        status = await client.get(
+            "/api/v1/providers/credential/status",
+            params={"project_id": project_id, "provider_name": "OpenAI"},
+            headers=headers,
+        )
+        assert status.status_code == 200, status.text
+        status_body = status.json()
+        assert status_body["configured"] is True
+        assert status_body["masked_key"] == "****-new"
+        assert "sk-new" not in status.text
+
+        providers = await client.get(
+            "/api/v1/providers", params={"project_id": project_id}, headers=headers
+        )
+        configuration = providers.json()["items"][0]["configuration"]
+        assert configuration["configuration_version"] == 2
+
+        missing = await client.put(
+            "/api/v1/providers/credential",
+            json={
+                "project_id": project_id,
+                "provider_name": "missing",
+                "api_key": "sk-new",
+            },
+            headers=headers,
+        )
+        assert missing.status_code == 404

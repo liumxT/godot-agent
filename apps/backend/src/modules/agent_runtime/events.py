@@ -3,11 +3,14 @@
 事件是运行时可审计性的基础：模型调用、工具调用、状态迁移、暂停/恢复/取消、
 检查点与错误都必须写入。事件不保存模型隐藏推理、密钥或完整文件内容。
 
-``sequence_number`` 在 Instance 内单调递增，唯一约束兜底并发写入。
+``sequence_number`` 在 Instance 内单调递增，唯一约束兜底并发写入：
+``append`` 先按 Instance 串行化分配（单进程内不产生冲突），命中唯一约束时
+再重读最大序号重试（覆盖跨进程/外部事务写入的冲突）。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -17,12 +20,15 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.errors import ValidationFailed
+from core.errors import DatabaseError, ValidationFailed
 from core.security.tokens import isoformat, utcnow
 from infrastructure.database.service import DatabaseService
 from infrastructure.database.transaction import transaction
 from modules.agent_runtime.models import AGENT_EVENT_TYPES, AgentEventModel
 from modules.agent_runtime.repository import AgentEventRepository
+
+# 唯一约束冲突后的最大尝试次数（含首次写入）。
+_SEQUENCE_CONFLICT_ATTEMPTS = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +75,8 @@ class AgentEventService:
     ) -> None:
         self._database = database
         self._clock = clock
+        # 进程内按 Instance 串行化序号分配，避免并发事务读到同一个最大值。
+        self._append_locks: dict[str, asyncio.Lock] = {}
 
     async def append_in_session(
         self,
@@ -108,17 +116,36 @@ class AgentEventService:
         execution_id: str | None = None,
         correlation_id: str | None = None,
     ) -> AgentEventView:
-        async with self._database.session() as session, transaction(session):
-            view = await self.append_in_session(
-                session,
-                instance_id=instance_id,
-                event_type=event_type,
-                payload=payload,
-                execution_id=execution_id,
-                correlation_id=correlation_id,
-            )
-            await session.flush()
-            return view
+        lock = self._append_lock(instance_id)
+        for attempt in range(1, _SEQUENCE_CONFLICT_ATTEMPTS + 1):
+            async with lock:
+                try:
+                    async with self._database.session() as session, transaction(session):
+                        view = await self.append_in_session(
+                            session,
+                            instance_id=instance_id,
+                            event_type=event_type,
+                            payload=payload,
+                            execution_id=execution_id,
+                            correlation_id=correlation_id,
+                        )
+                        await session.flush()
+                        return view
+                except DatabaseError as exc:
+                    if exc.code != "DATABASE_INTEGRITY_ERROR" or attempt == (
+                        _SEQUENCE_CONFLICT_ATTEMPTS
+                    ):
+                        raise
+            # 冲突（多为其它进程/外部事务已占用序号）：让出事件循环后重读最大序号。
+            await asyncio.sleep(0)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _append_lock(self, instance_id: str) -> asyncio.Lock:
+        lock = self._append_locks.get(instance_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._append_locks[instance_id] = lock
+        return lock
 
     async def last_sequence(self, instance_id: str) -> int:
         """返回该 Instance 已持久化的最大事件序号（无事件时为 0）。"""

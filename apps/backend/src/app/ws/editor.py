@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import weakref
 from dataclasses import dataclass
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -63,6 +64,18 @@ router = APIRouter()
 
 _logger = get_logger("backend.bridge")
 
+# 同一 Session 的绑定与断开清理必须串行：旧连接退出晚于新连接重绑时，
+# 无条件标记 DISCONNECTED 会覆盖新连接的 CONNECTED 状态。
+_session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _session_lock(session_id: str) -> asyncio.Lock:
+    lock = _session_locks.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _session_locks[session_id] = lock
+    return lock
+
 
 @router.websocket("/api/v1/ws/editor")
 async def editor_socket(websocket: WebSocket) -> None:
@@ -79,6 +92,7 @@ async def editor_socket(websocket: WebSocket) -> None:
         metrics.connection_opened()
     binding = None
     session_id: str | None = None
+    lease_id: str | None = None
     correlation_id: str | None = None
     try:
         hello_frame = await _receive_control(websocket, settings)
@@ -143,6 +157,7 @@ async def editor_socket(websocket: WebSocket) -> None:
                 session_id=session_id,
                 project_id=project.project_id,
             )
+            lease_id = lease.lease_id
         else:
             # 恢复流程：Session 有效则复用，项目变化走切换流程；失败不静默新建。
             try:
@@ -156,26 +171,28 @@ async def editor_socket(websocket: WebSocket) -> None:
                 if existing is None or existing.editor_instance_id != instance_id:
                     raise SessionInvalid("恢复会话缺少匹配的 Editor 绑定")
                 project_switched = existing.project_id != project.project_id
-                await binding_service.mark_recovering(resumed.session_id)
-                # 旧连接退出证明：无论是否切换项目，旧 Lease 一律撤销后重发。
-                await lease_service.revoke_for_session(
-                    resumed.session_id,
-                    reason="project_switched" if project_switched else "reconnected",
-                )
-                binding = await binding_service.bind(
-                    session_id=resumed.session_id,
-                    editor_instance_id=hello.editor_instance_id,
-                    project_id=project.project_id,
-                    godot_version=hello.godot_version,
-                    plugin_version=hello.plugin_version,
-                )
-                session_id = resumed.session_id
-                session_token = resume.session_token
-                session_expires_at = resumed.expires_at
-                lease = await lease_service.issue(
-                    session_id=session_id,
-                    project_id=project.project_id,
-                )
+                async with _session_lock(resumed.session_id):
+                    await binding_service.mark_recovering(resumed.session_id)
+                    # 旧连接退出证明：无论是否切换项目，旧 Lease 一律撤销后重发。
+                    await lease_service.revoke_for_session(
+                        resumed.session_id,
+                        reason="project_switched" if project_switched else "reconnected",
+                    )
+                    binding = await binding_service.bind(
+                        session_id=resumed.session_id,
+                        editor_instance_id=hello.editor_instance_id,
+                        project_id=project.project_id,
+                        godot_version=hello.godot_version,
+                        plugin_version=hello.plugin_version,
+                    )
+                    session_id = resumed.session_id
+                    session_token = resume.session_token
+                    session_expires_at = resumed.expires_at
+                    lease = await lease_service.issue(
+                        session_id=session_id,
+                        project_id=project.project_id,
+                    )
+                    lease_id = lease.lease_id
             except AppError:
                 if isinstance(metrics, BridgeMetrics):
                     metrics.recovery_failed_count()
@@ -310,15 +327,26 @@ async def editor_socket(websocket: WebSocket) -> None:
             metrics.connection_closed()
         if binding is not None and session_id is not None:
             try:
-                await services.get(
-                    "editor_session_service", EditorSessionService
-                ).mark_disconnected(session_id)
-                await _audit(
-                    services,
-                    AUDIT_BRIDGE_DISCONNECTED,
-                    session_id=session_id,
-                    resource=f"session:{session_id}",
-                )
+                async with _session_lock(session_id):
+                    active_lease = await services.get(
+                        "lease_service", LeaseService
+                    ).active_for_session(session_id)
+                    # 仅当本连接签发的 Lease 仍是当前活跃租约时才注销绑定；
+                    # 否则说明新连接已完成重绑，旧连接的清理必须让位。
+                    if (
+                        lease_id is None
+                        or active_lease is None
+                        or active_lease.lease_id == lease_id
+                    ):
+                        await services.get(
+                            "editor_session_service", EditorSessionService
+                        ).mark_disconnected(session_id)
+                        await _audit(
+                            services,
+                            AUDIT_BRIDGE_DISCONNECTED,
+                            session_id=session_id,
+                            resource=f"session:{session_id}",
+                        )
             except Exception:  # noqa: BLE001 - 清理失败只记录，不覆盖原始错误
                 log_event(
                     _logger,

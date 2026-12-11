@@ -29,6 +29,7 @@ from modules.product.repository import (
 )
 from modules.product.versioning import (
     COMPATIBILITY_MATRIX_VERSION,
+    COMPONENT_INDEX,
     GAME_ARTIFACT_VERSION_DOMAIN,
     PRODUCT_NAME,
     PRODUCT_VERSION,
@@ -132,11 +133,18 @@ class ProductService:
             return {"key": "database", "status": "FAILED", "detail": str(exc)}
 
     async def _schema_check(self) -> dict[str, str]:
+        expected = COMPONENT_INDEX["database_schema"].version
         try:
             async with self._database.session() as session:
                 version = await session.scalar(text("SELECT version_num FROM alembic_version"))
             if version is None:
                 return {"key": "schema", "status": "UNKNOWN", "detail": "未读取到迁移版本"}
+            if version != expected:
+                return {
+                    "key": "schema",
+                    "status": "FAILED",
+                    "detail": f"Schema {version} 与期望 {expected} 不一致",
+                }
             return {"key": "schema", "status": "PASS", "detail": f"Schema {version}"}
         except Exception as exc:  # noqa: BLE001 - 无法读取 Schema 时返回 UNKNOWN
             return {"key": "schema", "status": "UNKNOWN", "detail": str(exc)}

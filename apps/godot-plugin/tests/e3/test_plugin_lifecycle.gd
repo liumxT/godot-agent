@@ -37,7 +37,7 @@ func test_enable() -> void:
 	assert_eq(service.calls, ["initialize", "start"])
 	assert_eq(host.docks.size(), 1)
 	assert_not_null(service.context)
-	assert_eq(service.context.get_config("backend_url"), "http://127.0.0.1:8765")
+	assert_eq(service.context.get_config("backend_url"), "http://127.0.0.1:8877")
 	assert_eq(str(lifecycle.status().get("state")), "READY")
 
 	lifecycle.disable("test_done")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import zipfile
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +22,12 @@ from modules.product.diagnostics import DiagnosticsService
 from modules.product.installer import InstallationService
 from modules.product.licensing import LicenseService
 from modules.product.migrations import ProductMigrationService
-from modules.product.models import LICENSE_CLOCK_ANOMALY, LICENSE_EXPIRED, LICENSE_GRACE
+from modules.product.models import (
+    LICENSE_CLOCK_ANOMALY,
+    LICENSE_EXPIRED,
+    LICENSE_GRACE,
+    LICENSE_REVOKED,
+)
 from modules.product.privacy import PrivacyService
 from modules.product.recovery import RecoveryService
 from modules.product.release_pipeline import ProductReleaseService
@@ -31,13 +37,13 @@ from modules.product.versioning import COMPONENTS
 
 ALL_COMPONENTS = [item.component_id for item in COMPONENTS]
 EVIDENCE = {
-    "unit_tests": True,
-    "integration_tests": True,
-    "godot_plugin_tests": True,
-    "compatibility_matrix": True,
-    "installer_smoke": True,
-    "security_scan": True,
-    "rollback_drill": True,
+    "unit_tests": {"hash": "a" * 64},
+    "integration_tests": {"hash": "b" * 64},
+    "godot_plugin_tests": {"hash": "c" * 64},
+    "compatibility_matrix": {"hash": "d" * 64},
+    "installer_smoke": {"hash": "e" * 64},
+    "security_scan": {"hash": "f" * 64},
+    "rollback_drill": {"hash": "a" * 64},
 }
 
 
@@ -84,6 +90,28 @@ def _install_dirs(tmp_path: Path) -> dict[str, str]:
     }
 
 
+def _make_plugin_zip(tmp_path: Path, *, name: str = "plugin-backup.zip") -> tuple[Path, str]:
+    """构造一个含 plugin.cfg 的真实插件备份 zip，返回 (路径, sha256 十六进制)。"""
+    zip_path = tmp_path / name
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        archive.writestr("plugin.cfg", "[plugin]\nname=Godot AI Agent\n")
+        archive.writestr("plugin.gd", "extends Node\n")
+    digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    return zip_path, digest
+
+
+async def _ensure_installation(app, tmp_path: Path) -> Path:
+    """登记一条安装记录，使恢复服务能解析 install_dir/config_dir。"""
+    installer = _service(app, "installation_service", InstallationService)
+    await installer.start(
+        **_install_dirs(tmp_path),
+        components=ALL_COMPONENTS,
+        disk_free_gb=20,
+        writable=True,
+    )
+    return Path(_install_dirs(tmp_path)["install_dir"])
+
+
 # ------------------------------------------------------------------ product info
 async def test_product_info_capabilities_and_health(tmp_path) -> None:
     async with _running(tmp_path) as app:
@@ -107,12 +135,28 @@ async def test_product_info_capabilities_and_health(tmp_path) -> None:
         assert health["overall"] in {"WARNING", "PASS"}
         keys = {item["key"] for item in health["checks"]}
         assert keys == {"database", "schema", "installation", "license", "operations"}
+        # Schema 健康必须与当前迁移头比对，而不是见到任何版本就 PASS。
+        schema_check = next(item for item in health["checks"] if item["key"] == "schema")
+        assert schema_check["status"] == "PASS"
+        assert "000035" in schema_check["detail"]
+
+
+def _make_install_source(tmp_path: Path) -> Path:
+    source = tmp_path / "src_bundle"
+    (source / "backend").mkdir(parents=True)
+    (source / "backend" / "godot_ai_backend.exe").write_text("fake-binary", encoding="utf-8")
+    (source / "plugin").mkdir(parents=True)
+    (source / "plugin" / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    (source / "plugin" / "plugin.gd").write_text("extends Node\n", encoding="utf-8")
+    return source
 
 
 async def test_installation_lifecycle_preserves_user_data(tmp_path) -> None:
     async with _running(tmp_path) as app:
         installer = _service(app, "installation_service", InstallationService)
         dirs = _install_dirs(tmp_path)
+        source = _make_install_source(tmp_path)
+        install_dir = Path(dirs["install_dir"])
 
         started = await installer.start(
             **dirs, components=ALL_COMPONENTS, disk_free_gb=20, writable=True
@@ -120,7 +164,29 @@ async def test_installation_lifecycle_preserves_user_data(tmp_path) -> None:
         installation_id = started["installation_id"]
         assert started["status"] == "INSTALLING"
 
-        await installer.record_step(installation_id, step_name="copy_backend", status="COMPLETED")
+        # 文件步骤必须真实落盘：create_directories / copy_backend / install_plugin。
+        await installer.run_file_step(installation_id, "create_directories")
+        assert install_dir.is_dir()
+        assert Path(dirs["config_dir"]).is_dir()
+
+        backend_step = await installer.run_file_step(
+            installation_id, "copy_backend", source_dir=str(source)
+        )
+        assert backend_step["status"] == "COMPLETED"
+        assert (install_dir / "godot_ai_backend.exe").exists()
+
+        plugin_step = await installer.run_file_step(
+            installation_id, "install_plugin", source_dir=str(source)
+        )
+        assert plugin_step["status"] == "COMPLETED"
+        assert (install_dir / "addons" / "godot_ai_agent" / "plugin.cfg").exists()
+
+        # 没有真实复制证据不得把 copy_backend 标记为完成。
+        with pytest.raises(ValidationFailed):
+            await installer.record_step(
+                installation_id, step_name="copy_backend", status="COMPLETED"
+            )
+
         partial = await installer.verify(installation_id, {"backend_startable": True})
         assert partial["status"] == "PARTIAL"
 
@@ -145,6 +211,12 @@ async def test_installation_lifecycle_preserves_user_data(tmp_path) -> None:
 
         health = await _service(app, "product_service", ProductService).health()
         assert health["overall"] == "PASS"
+
+        # TR-2.2：故意删除已复制文件后，verify 不得再 COMPLETED（不信任自报 True）。
+        (install_dir / "addons" / "godot_ai_agent" / "plugin.cfg").unlink()
+        tampered = await installer.verify(installation_id, verification)
+        assert tampered["status"] != "COMPLETED"
+        assert (await installer.get(installation_id))["status"] != "COMPLETED"
 
         rolled = await installer.rollback(installation_id)
         assert rolled["status"] == "ROLLED_BACK"
@@ -230,6 +302,37 @@ async def test_license_grace_expiry_and_feature_revocation(tmp_path) -> None:
         assert await licenses.has_feature("unknown_feature") is False
 
 
+@pytest.mark.asyncio
+async def test_revoked_license_is_invalid_and_capabilities_gated(tmp_path) -> None:
+    """TR-9：撤销后授权 invalid、features 清空、capabilities 受限。"""
+
+    async with _running(tmp_path) as app:
+        licenses = _service(app, "license_service", LicenseService)
+        product = _service(app, "product_service", ProductService)
+        issued = datetime.now(UTC) - timedelta(days=1)
+        registered = await licenses.register(
+            license_mode="LOCAL",
+            license_reference="local-ref",
+            issued_at=issued,
+            expires_at=issued + timedelta(days=365),
+        )
+        active = await licenses.evaluate()
+        assert active["valid"] is True
+        assert "multi_agent" in active["features"]
+
+        await licenses.mark_revoked(registered["license_id"])
+        revoked = await licenses.evaluate()
+        assert revoked["status"] == LICENSE_REVOKED
+        assert revoked["valid"] is False
+        assert revoked["features"] == []
+        assert await licenses.has_feature("multi_agent") is False
+
+        caps = await product.capabilities()
+        assert caps["licenses"]["valid"] is False
+        available = {item["key"]: item["available"] for item in caps["capabilities"]}
+        assert available["multi_agent"] is False
+
+
 # ---------------------------------------------------------------------- update
 async def test_update_requires_signature_and_approval(tmp_path) -> None:
     async with _running(tmp_path) as app:
@@ -241,7 +344,9 @@ async def test_update_requires_signature_and_approval(tmp_path) -> None:
         with pytest.raises(ValidationFailed):
             await updates.create_operation(unsigned["manifest_id"])
 
-        payload = _manifest()
+        package = b"fake-update-package-bytes"
+        digest = "sha256:" + hashlib.sha256(package).hexdigest()
+        payload = _manifest(package_hash=digest)
         signed = await updates.register_manifest(
             payload, signature=sign_manifest(payload, key), signing_key=key
         )
@@ -254,8 +359,32 @@ async def test_update_requires_signature_and_approval(tmp_path) -> None:
 
         approved = await updates.approve(operation["operation_id"])
         assert approved["status"] == "APPROVED"
-        installed = await updates.install(operation["operation_id"])
+        # 未暂存真实包时不得安装（禁止只写状态的假成功）。
+        with pytest.raises(ValidationFailed):
+            await updates.install(operation["operation_id"], install_dir=str(tmp_path / "target"))
+
+        staged = await updates.stage_package(operation["operation_id"], source_bytes=package)
+        assert staged["status"] == "DOWNLOADED"
+        install_dir = tmp_path / "target"
+        installed = await updates.install(operation["operation_id"], install_dir=str(install_dir))
         assert installed["status"] == "COMPLETED"
+        # TR-3.1：真实文件被替换且内容哈希与清单一致。
+        target_file = install_dir / f"update_{signed['product_version']}.bin"
+        assert target_file.exists()
+        assert "sha256:" + hashlib.sha256(target_file.read_bytes()).hexdigest() == digest
+
+        # TR-3.2：包内容与 package_hash 不一致时 stage 失败、操作 FAILED、且不替换文件。
+        bad_payload = _manifest(package_hash=digest)
+        bad_signed = await updates.register_manifest(
+            bad_payload, signature=sign_manifest(bad_payload, key), signing_key=key
+        )
+        bad_op = await updates.create_operation(bad_signed["manifest_id"])
+        await updates.approve(bad_op["operation_id"])
+        bad_dir = tmp_path / "bad_target"
+        with pytest.raises(ValidationFailed):
+            await updates.stage_package(bad_op["operation_id"], source_bytes=b"different-content")
+        assert (await updates.status(bad_op["operation_id"]))["status"] == "FAILED"
+        assert not (bad_dir / f"update_{bad_signed['product_version']}.bin").exists()
 
         downgrade = _manifest(product_version="0.9.0")
         downgrade_manifest = await updates.register_manifest(
@@ -311,24 +440,47 @@ async def test_migration_requires_confirmation_backup_and_completes(tmp_path) ->
 async def test_migration_downgrade_and_already_at_target(tmp_path) -> None:
     async with _running(tmp_path) as app:
         migrations = _service(app, "product_migration_service", ProductMigrationService)
-        assert (await migrations.plan(current_schema_version="000034"))["status"] == (
+        assert (await migrations.plan(current_schema_version="000036"))["status"] == (
             "DOWNGRADE_BLOCKED"
         )
-        assert (await migrations.plan(current_schema_version="000033"))["status"] == (
+        assert (await migrations.plan(current_schema_version="000035"))["status"] == (
             "ALREADY_AT_TARGET"
         )
         with pytest.raises(ValidationFailed):
             await migrations.plan(current_schema_version="schema-x")
 
 
+async def test_migration_without_real_runner_does_not_complete(tmp_path) -> None:
+    # TR-4.1: 未装配真实 runner 时 execute 不得完成（杜绝只写状态的假成功）。
+    from infrastructure.database.service import DatabaseService
+    from modules.product.models import MIGRATION_PLANNED
+    from modules.product.repository import ProductMigrationRunRepository
+
+    async with _running(tmp_path) as app:
+        database = app.state.services.get("database", DatabaseService)
+        migrations = ProductMigrationService(database, runner=None)
+        plan = await migrations.plan(current_schema_version="000030")
+        run = await migrations.prepare(plan["migration_id"])
+        with pytest.raises(ValidationFailed):
+            await migrations.execute(run["run_id"], confirmed=True)
+        async with database.session() as session:
+            refreshed = await ProductMigrationRunRepository(session).get(run["run_id"])
+        assert refreshed is not None
+        # 守卫在任何事务写入前抛错，run 应保持 PLANNED、绝不是 COMPLETED。
+        assert refreshed.status == MIGRATION_PLANNED
+        assert refreshed.status != "COMPLETED"
+
+
 # -------------------------------------------------------------------- recovery
 async def test_recovery_unknown_state_requires_manual_verification(tmp_path) -> None:
     async with _running(tmp_path) as app:
+        install_dir = await _ensure_installation(app, tmp_path)
         recovery = _service(app, "recovery_service", RecoveryService)
+        zip_path, digest = _make_plugin_zip(tmp_path)
         point = await recovery.create_point(
             kind="PLUGIN",
-            path=str(tmp_path / "plugin-backup.zip"),
-            integrity_hash="sha256:" + "b" * 64,
+            path=str(zip_path),
+            integrity_hash="sha256:" + digest,
             description="plugin",
             product_version="1.0.0",
         )
@@ -349,11 +501,40 @@ async def test_recovery_unknown_state_requires_manual_verification(tmp_path) -> 
             manual_verification_done=True,
         )
         assert executed["status"] == "RECOVERED"
+        # TR-5.1: PLUGIN 恢复必须真实落盘，不能只写状态。
+        plugin_cfg = install_dir / "addons" / "godot_ai_agent" / "plugin.cfg"
+        assert plugin_cfg.is_file()
         assert executed["preserved_user_data"] is True
         assert executed["deleted_user_project"] is False
         assert (await recovery.list_points())[0]["recovery_point_id"] == (
             point["recovery_point_id"]
         )
+
+
+async def test_recovery_hash_mismatch_blocks_recovered(tmp_path) -> None:
+    # TR-5.2: integrity_hash 与实际包内容不符时不得 RECOVERED，且不恢复文件。
+    async with _running(tmp_path) as app:
+        install_dir = await _ensure_installation(app, tmp_path)
+        recovery = _service(app, "recovery_service", RecoveryService)
+        zip_path, _ = _make_plugin_zip(tmp_path, name="plugin-bad.zip")
+        point = await recovery.create_point(
+            kind="PLUGIN",
+            path=str(zip_path),
+            integrity_hash="sha256:" + "0" * 64,
+            description="plugin",
+            product_version="1.0.0",
+        )
+        inspection = await recovery.inspect(point["recovery_point_id"])
+        await recovery.plan(inspection["operation_id"])
+        executed = await recovery.execute(
+            inspection["operation_id"],
+            confirmed=True,
+            manual_verification_done=True,
+        )
+        assert executed["status"] != "RECOVERED"
+        assert executed["status"] == "RECOVERY_FAILED"
+        plugin_cfg = install_dir / "addons" / "godot_ai_agent" / "plugin.cfg"
+        assert not plugin_cfg.exists()
 
 
 # ----------------------------------------------------------------- diagnostics
@@ -367,19 +548,22 @@ async def test_support_bundle_redacts_secrets_and_requires_confirmation(tmp_path
         }
         preview = diagnostics.prepare_bundle(context, logs=["password=pw"])
         assert preview["contains_project_source"] is False
-        assert preview["contains_secrets"] is False
+        # 输入确实含密钥，如实标注（内容已被脱敏，不再含明文）。
+        assert preview["contains_secrets"] is True
+        assert preview["bundle"]["logs"] == ["password=<redacted>"]
         assert preview["bundle"]["excluded"]["project_source"] is True
 
         with pytest.raises(ValidationFailed):
             await diagnostics.export_bundle(context, created_by="cli_admin")
 
         exported = await diagnostics.export_bundle(
-            context, created_by="cli_admin", confirmed=True, logs=["sk-abcdefghijklmnop"]
+            context, created_by="cli_admin", confirmed=True, logs=["password=pw"]
         )
         bundle_path = Path(exported["path"])
         assert bundle_path.exists()
         serialized = bundle_path.read_text(encoding="utf-8")
-        assert "sk-abcdefghijklmnop" not in serialized
+        assert "password=pw" not in serialized
+        assert "password=<redacted>" in serialized
         assert "C:/Users/tester" not in serialized
         assert exported["sha256"] == hashlib.sha256(bundle_path.read_bytes()).hexdigest()
         assert (await diagnostics.list_bundles())[0]["bundle_id"] == exported["bundle_id"]
@@ -422,6 +606,25 @@ async def test_privacy_telemetry_defaults_off_and_deletion_scope(tmp_path) -> No
         deleted = await privacy.delete_user_data(scope="telemetry", confirmed=True)
         assert deleted["project_files_touched"] is False
         assert (await privacy.telemetry_state())["enabled"] is False
+
+
+async def test_delete_diagnostics_removes_bundle_files(tmp_path) -> None:
+    """TR-10.2：删除诊断支持包必须物理删除落盘文件，而非仅删 DB 记录。"""
+
+    async with _running(tmp_path) as app:
+        diagnostics = _service(app, "diagnostics_service", DiagnosticsService)
+        privacy = _service(app, "privacy_service", PrivacyService)
+        exported = await diagnostics.export_bundle(
+            {"product": {"version": "1.0.0"}}, created_by="cli_admin", confirmed=True
+        )
+        bundle_path = Path(exported["path"])
+        assert bundle_path.exists()
+
+        result = await privacy.delete_user_data(scope="diagnostics", confirmed=True)
+        assert result["deleted_records"] >= 1
+        assert result["deleted_files"] >= 1
+        assert not bundle_path.exists()
+        assert await diagnostics.list_bundles() == []
 
 
 # --------------------------------------------------------------------- release

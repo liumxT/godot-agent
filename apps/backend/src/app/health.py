@@ -90,6 +90,9 @@ async def collect_health(lifecycle: Lifecycle, services: ServiceRegistry) -> Hea
     checks.append(_logging_check())
     checks.append(_events_check(services, database))
     checks.append(_presence_check(services, "backup", service_type=BackupService))
+    shutdown_check = _shutdown_check(lifecycle)
+    if shutdown_check is not None:
+        checks.append(shutdown_check)
 
     if application.status in (HealthStatus.STARTING, HealthStatus.STOPPING):
         return HealthReport(application.status, tuple(checks))
@@ -124,6 +127,21 @@ def _application_check(state: LifecycleState) -> HealthCheck:
     if state is LifecycleState.STOPPING:
         return HealthCheck("application", HealthStatus.STOPPING, state.value)
     return HealthCheck("application", HealthStatus.UNHEALTHY, state.value)
+
+
+def _shutdown_check(lifecycle: object) -> HealthCheck | None:
+    """最近一次关闭报告存在时输出 ``shutdown_degraded`` 标记。
+
+    正常关闭为 HEALTHY/clean；关闭全绿前（未关闭过）不输出该检查项。
+    """
+
+    manager = getattr(lifecycle, "manager", None)
+    report = getattr(manager, "last_shutdown_report", None)
+    if report is None:
+        return None
+    if report.degraded:
+        return HealthCheck("shutdown", HealthStatus.DEGRADED, "shutdown_degraded")
+    return HealthCheck("shutdown", HealthStatus.HEALTHY, "clean")
 
 
 def _presence_check(

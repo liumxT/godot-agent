@@ -1,0 +1,9 @@
+{
+  "protocol_version": "1.0",
+  "event_id": "evt_01HZXCHATUNKNOWN",
+  "session_id": "chs_a1b2c3d4e5f6",
+  "sequence": 7,
+  "type": "chat.unknown",
+  "timestamp": "2026-12-01T03:01:00Z",
+  "payload": {}
+}

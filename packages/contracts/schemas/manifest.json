@@ -228,6 +228,78 @@
       "schema": "bridge/runtime.schema.json",
       "file": "examples/bridge/runtime.invalid.build_mode.json",
       "valid": false
+    },
+    {
+      "id": "chat.session.valid",
+      "schema": "chat/session.schema.json",
+      "file": "examples/chat/session.valid.json",
+      "valid": true
+    },
+    {
+      "id": "chat.session.invalid.bad_status",
+      "schema": "chat/session.schema.json",
+      "file": "examples/chat/session.invalid.bad_status.json",
+      "valid": false
+    },
+    {
+      "id": "chat.message.valid",
+      "schema": "chat/message.schema.json",
+      "file": "examples/chat/message.valid.json",
+      "valid": true
+    },
+    {
+      "id": "chat.message.invalid.bad_role",
+      "schema": "chat/message.schema.json",
+      "file": "examples/chat/message.invalid.bad_role.json",
+      "valid": false
+    },
+    {
+      "id": "chat.stream-event.valid",
+      "schema": "chat/stream-event.schema.json",
+      "file": "examples/chat/stream-event.valid.json",
+      "valid": true
+    },
+    {
+      "id": "chat.stream-event.invalid.unknown_type",
+      "schema": "chat/stream-event.schema.json",
+      "file": "examples/chat/stream-event.invalid.unknown_type.json",
+      "valid": false
+    },
+    {
+      "id": "chat.approval.valid",
+      "schema": "chat/approval.schema.json",
+      "file": "examples/chat/approval.valid.json",
+      "valid": true
+    },
+    {
+      "id": "chat.approval.invalid.empty_options",
+      "schema": "chat/approval.schema.json",
+      "file": "examples/chat/approval.invalid.empty_options.json",
+      "valid": false
+    },
+    {
+      "id": "chat.request.create.valid",
+      "schema": "chat/request.schema.json",
+      "file": "examples/chat/request.create.valid.json",
+      "valid": true
+    },
+    {
+      "id": "chat.request.send.valid",
+      "schema": "chat/request.schema.json",
+      "file": "examples/chat/request.send.valid.json",
+      "valid": true
+    },
+    {
+      "id": "chat.request.decision.valid",
+      "schema": "chat/request.schema.json",
+      "file": "examples/chat/request.decision.valid.json",
+      "valid": true
+    },
+    {
+      "id": "chat.request.invalid.unknown_kind",
+      "schema": "chat/request.schema.json",
+      "file": "examples/chat/request.invalid.unknown_kind.json",
+      "valid": false
     }
   ]
 }

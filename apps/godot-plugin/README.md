@@ -22,8 +22,9 @@ addons/godot_ai_agent/
 方式一（开发宿主工程）：直接打开 `apps/godot-plugin`，插件已在该工程的
 `project.godot` 中启用。
 
-方式二（安装到其他工程）：把 `addons/godot_ai_agent` 复制到目标工程的
-`addons/` 下，在「项目设置 → 插件」中启用「Godot AI Agent」。
+方式二（安装到其他工程）：在仓库根目录运行 `导入插件到项目.cmd` 并选择目标工程，
+脚本会复制插件并自动在 `project.godot` 中启用（相同版本重复执行会跳过）。
+Windows 安装包用户可从开始菜单「导入插件到 Godot 项目」执行同样的操作。
 
 ## 约束
 

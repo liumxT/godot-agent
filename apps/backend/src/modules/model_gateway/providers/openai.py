@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from core.errors import ProviderNotConfigured
 from modules.model_gateway.models import (
     PROVIDER_TYPE_OPENAI,
     PROVIDER_TYPE_OPENAI_COMPATIBLE,
@@ -182,6 +183,25 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             usage=usage,
             finish_reason=finish_reason,
         )
+
+    async def verify_credential(self, api_key: str | None = None) -> None:
+        """用最小的只读请求 ``GET /models`` 验证密钥是否可用。"""
+
+        key = api_key if api_key is not None else self._api_key
+        if self.requires_api_key and not key:
+            raise ProviderNotConfigured(
+                "Provider 缺少 API Key",
+                details={"provider_type": self.provider_type, "secret_hint": "api_key"},
+            )
+        headers = {"authorization": f"Bearer {key}"} if key else {}
+        url = self._endpoint.rstrip("/") + "/models"
+        async with self._client() as client:
+            try:
+                response = await client.get(url, headers=headers)
+            except httpx.HTTPError as exc:
+                raise self._failure_from_exception(exc) from exc
+        if response.status_code >= 400:
+            raise self._failure_from_response(response)
 
     def _completions_url(self) -> str:
         return self._endpoint.rstrip("/") + "/chat/completions"

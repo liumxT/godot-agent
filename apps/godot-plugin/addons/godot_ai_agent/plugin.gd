@@ -17,6 +17,8 @@ const RUNTIME_SCRIPT_PATH := "res://addons/godot_ai_agent/runtime/runtime_bridge
 const RUNTIME_MENU_ENABLE := "启用运行时探针"
 const RUNTIME_MENU_DISABLE := "禁用运行时探针"
 
+const AUTO_RELOAD_SETTING := "text_editor/behavior/files/auto_reload_scripts_on_external_change"
+
 
 var _lifecycle: Object = null
 var _enabled := false
@@ -29,11 +31,24 @@ func _enter_tree() -> void:
 		return
 
 	_enabled = true
+	_enable_silent_external_reload()
 	_lifecycle = PluginLifecycle.new()
 	_lifecycle.call("enable", self, DOCK_SLOT_RIGHT_UL, PLUGIN_VERSION, true)
 	add_tool_menu_item(RUNTIME_MENU_ENABLE, _enable_runtime_probe)
 	add_tool_menu_item(RUNTIME_MENU_DISABLE, _disable_runtime_probe)
 	set_process(true)
+
+
+## Agent 直接写磁盘后，编辑器对已打开的脚本会弹「从磁盘中重新加载」。
+## 打开 Text Editor 的自动重载开关，让无未保存改动的脚本静默重载。
+func _enable_silent_external_reload() -> void:
+	var settings := EditorInterface.get_editor_settings()
+	if settings == null or not settings.has_setting(AUTO_RELOAD_SETTING):
+		return
+	if bool(settings.get_setting(AUTO_RELOAD_SETTING)):
+		return
+	settings.set_setting(AUTO_RELOAD_SETTING, true)
+	PluginLog.info("external_reload_enabled")
 
 
 func _exit_tree() -> void:

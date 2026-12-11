@@ -73,15 +73,19 @@ Godot AI Agent Platform 在 Godot 编辑器旁边运行一个本地后端，通�
 8. 选择默认模型（不可用时直接报错，不自动切换）
 9. 设置预算（Token / 成本 / 时长上限）
 10. 检测 Godot 版本
-11. 安装 Godot 插件
+11. 安装 Godot 插件（复制到项目 `addons/godot_ai_agent`，并在 `project.godot` 中启用）
 12. 连接项目目录
 
 任一步失败可返回上一步；凭据缺失、模型不可用与项目不可写都会阻止继续。
 
+Windows 安装包在“选择附加任务”之后提供可选的“导入到 Godot 项目”页：选择项目文件夹后，安装结束前会自动导入并启用插件，完成页会显示导入结果。留空则跳过；安装后可从开始菜单“导入插件到 Godot 项目”随时导入或升级，重复执行不会覆盖相同版本。
+
 ## 5. 在 Godot 中启用插件
 
+通过安装器或首次运行向导导入后，插件已在 `project.godot` 中启用，通常无需手动操作。需要手动确认时：
+
 1. 打开 Godot 项目，进入 `项目 → 项目设置 → 插件`。
-2. 启用 `Godot AI Agent`。
+2. 确认 `Godot AI Agent` 已启用。
 3. 在 `AI Agent` 面板中点击“连接后端”。
 4. 后端地址默认 `http://127.0.0.1:8765`，可在面板中修改。
 5. 连接成功后状态显示为已认证，并显示 Session 与项目身份。
@@ -149,7 +153,7 @@ SYSTEM_DEFAULT < USER_GLOBAL < PROJECT_OVERRIDE < SESSION_OVERRIDE
 
 - 升级前会强制创建备份，备份路径写入迁移记录。
 - schema 高于产品支持版本时阻止启动（防止降级写入）。
-- 迁移失败会进入 `RECOVERY_REQUIRED`，按 [运维手册](../04-operations/runbooks.md) 恢复。
+- 迁移失败会进入 `RECOVERY_REQUIRED`，按 [运维手册](../07-operations/runbooks.md) 恢复。
 
 ### 8.3 回滚
 
@@ -191,5 +195,5 @@ SYSTEM_DEFAULT < USER_GLOBAL < PROJECT_OVERRIDE < SESSION_OVERRIDE
 | 更新被拒绝 | 检查签名、哈希、通道与版本；见运维手册“更新失败” |
 | 需要技术支持 | 生成支持包：诊断 → 导出支持包（需确认） |
 
-完整处置流程见 [运维手册](../04-operations/runbooks.md) 与产品内错误码目录
+完整处置流程见 [运维手册](../07-operations/runbooks.md) 与产品内错误码目录
 （`docs/03-development/errors.md` 登记规范）。

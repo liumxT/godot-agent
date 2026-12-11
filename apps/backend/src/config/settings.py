@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ipaddress
+from decimal import Decimal
 from enum import Enum
 
 from pydantic import Field, ValidationError, field_validator
@@ -116,6 +117,29 @@ class Settings(BaseSettings):
     model_gateway_max_retries: int = Field(default=2, ge=0, le=5)
     model_gateway_retry_backoff_seconds: float = Field(default=0.5, ge=0, le=10)
     model_gateway_max_request_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
+    # P1 固定单模型：只使用指定模型，不做自动降级；路由扩展能力保留但暂不启用
+    model_gateway_mode: str = "single_model"
+    model_gateway_default_model_key: str = "deepseek-chat"
+    # P1 DeepSeek 接入：端点与单价（USD / 1M tokens，仅用于费用估算）
+    model_gateway_deepseek_endpoint: str = "https://api.deepseek.com/v1"
+    model_gateway_deepseek_input_price: Decimal = Field(default=Decimal("0.27"), ge=0)
+    model_gateway_deepseek_output_price: Decimal = Field(default=Decimal("1.10"), ge=0)
+
+    # P2 对话域：会话保留期、单会话消息上限与过期清理周期
+    chat_retention_days: int = Field(default=7, ge=1, le=90)
+    chat_max_messages_per_session: int = Field(default=200, ge=2, le=10000)
+    chat_cleanup_interval_seconds: int = Field(default=3600, ge=60, le=86400)
+    # 系统提示词从 Prompt 模块按名称取激活版本；缺失时回退内置默认提示词
+    chat_system_prompt_name: str = "chat.system"
+    # 单轮默认最大输出 token；请求 budget.max_tokens 可覆盖（仍受此上限约束）
+    chat_default_max_output_tokens: int = Field(default=2048, ge=1, le=32768)
+    # 参与模型调用的历史消息条数上限（按最近优先截断）
+    chat_history_max_messages: int = Field(default=40, ge=1, le=200)
+    # 上下文摘要字符上限，避免系统提示词无限膨胀
+    chat_context_max_chars: int = Field(default=4000, ge=200, le=32000)
+    # Agent 审批模式：strict 全部人工确认；balanced 普通写入与只读命令自动放行；
+    # trusted 在 balanced 基础上放宽到所有非敏感写入（敏感文件始终人工确认）。
+    agent_approval_mode: str = Field(default="strict", pattern="^(strict|balanced|trusted)$")
 
     @field_validator("host")
     @classmethod

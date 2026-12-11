@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -42,6 +43,8 @@ class DatabaseService:
         self._engine: AsyncEngine | None = None
         self._session_factory: async_sessionmaker[AsyncSession] | None = None
         self._disposed = False
+        self._disposing = False
+        self._dispose_lock = asyncio.Lock()
 
     @property
     def database_url(self) -> str:
@@ -132,17 +135,35 @@ class DatabaseService:
         )
 
     async def dispose(self) -> None:
-        """释放连接池；幂等，关闭流程可重复调用。
+        """释放连接池；成功后幂等，取消/失败后可重试。
 
-        释放后清空引擎引用，使恢复流程可以重新 ``initialize()``。
+        状态语义：``_disposing`` 表示释放进行中，``_disposed`` 仅在
+        ``engine.dispose()`` 成功返回后置位。因此：
+
+        - 被取消或抛错时保留引擎引用并恢复 ``_disposing``，允许后续重试；
+        - 并发调用由锁串行化，后到者要么等待前一个完成（幂等返回），
+          要么在前一个失败后真正重试，不会返回虚假的成功结果；
+        - 等待时间由调用方（关闭步骤超时）约束，本方法不额外增加等待上限。
+
+        注意：``engine.dispose()`` 失败时可能已部分释放连接池，
+        不能假定资源完全未变；调用方应把失败视为“状态未知”并重试。
         """
 
         if self._engine is None or self._disposed:
             return
-        self._disposed = True
-        await self._engine.dispose()
-        self._engine = None
-        self._session_factory = None
+        async with self._dispose_lock:
+            # 进入临界区后重新判断：前一个持锁者可能已完成释放或已重新初始化。
+            if self._engine is None or self._disposed:
+                return
+            engine = self._engine
+            self._disposing = True
+            try:
+                await engine.dispose()
+            finally:
+                self._disposing = False
+            self._disposed = True
+            self._engine = None
+            self._session_factory = None
         log_event(self._logger, logging.INFO, "database_closed", component="database")
 
     async def ping(self) -> bool:

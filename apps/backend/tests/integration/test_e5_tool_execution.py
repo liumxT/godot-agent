@@ -337,7 +337,67 @@ async def test_unknown_execution_is_recovered_by_inspection(tmp_path: Path) -> N
         assert len(adapter.inspections) == 1
 
 
+async def test_cancelled_dispatch_marks_unknown_and_releases_lock(tmp_path: Path) -> None:
+    async with _running(tmp_path) as app:
+        project = await _project(app, tmp_path)
+        adapter = _adapter(app)
+        started = asyncio.Event()
+
+        async def hanging(context: ToolDispatchContext) -> AdapterResult:
+            started.set()
+            await asyncio.sleep(30)
+            return _success_result()
+
+        adapter.executor = hanging
+        adapter.inspector = lambda context: _async_value(_success_result())
+        tool = await _register_tool(app, idempotency_policy="KEYED")
+        session_id, client_id = await _actor(app)
+        await _grant(app, project.project_id, session_id, client_id, "editor")
+
+        key = build_idempotency_key(
+            project_id=project.project_id, tool_id=tool.tool_id, logical_operation_id="op-cancel"
+        )
+        request = _request(project.project_id, tool, session_id, client_id, idempotency_key=key)
+
+        task = asyncio.create_task(_executor(app).execute(request))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        page = await _executor(app).list_for_project(project.project_id)
+        cancelled = page["items"][0]
+        assert cancelled.status == EXECUTION_UNKNOWN
+        assert cancelled.error_code == "TOOL_EXECUTION_CANCELLED"
+        assert await _locks(app).active_for_resource(project.project_id, RESOURCE) == ()
+
+        second = await _executor(app).execute(request)
+        assert second.reused is True
+        assert second.status == EXECUTION_SUCCEEDED
+        assert second.verification_status == "VERIFIED"
+        assert len(adapter.inspections) == 1
+
+
+async def test_cancelled_dispatch_does_not_mark_completed_execution(tmp_path: Path) -> None:
+    async with _running(tmp_path) as app:
+        project = await _project(app, tmp_path)
+        _adapter(app)
+        tool = await _register_tool(app)
+        session_id, client_id = await _actor(app)
+        await _grant(app, project.project_id, session_id, client_id, "editor")
+
+        result = await _executor(app).execute(
+            _request(project.project_id, tool, session_id, client_id)
+        )
+        assert result.status == EXECUTION_SUCCEEDED
+
+        await _executor(app)._mark_cancelled(result.execution_id)
+        view = await _executor(app).get(result.execution_id)
+        assert view.status == EXECUTION_SUCCEEDED
+
+
 async def test_timeout_marks_execution_unknown_for_recovery(tmp_path: Path) -> None:
+
     async with _running(tmp_path) as app:
         project = await _project(app, tmp_path)
         adapter = _adapter(app)

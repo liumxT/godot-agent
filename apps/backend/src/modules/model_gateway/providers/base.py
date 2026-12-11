@@ -211,6 +211,20 @@ class BaseProviderAdapter:
             )
         return ProviderHealth(provider_type=self.provider_type, status="CONFIGURED")
 
+    async def verify_credential(self, api_key: str | None = None) -> None:
+        """校验密钥可用性；默认只做本地校验，网络探测由具体适配器覆盖。
+
+        失败时抛出 :class:`ProviderCallFailure` 或配置类 ``AppError``，
+        调用方据此在保存密钥前给出明确提示，而不是静默保存。
+        """
+
+        key = api_key if api_key is not None else self._api_key
+        if self.requires_api_key and not key:
+            raise ProviderNotConfigured(
+                "Provider 缺少 API Key",
+                details={"provider_type": self.provider_type, "secret_hint": "api_key"},
+            )
+
     def normalize_error(self, error: BaseException) -> ProviderErrorInfo:
         category = _category_for(error)
         return ProviderErrorInfo(
@@ -350,6 +364,9 @@ def _invalid_tool_call(message: str) -> ProviderCallFailure:
 def _category_for_status(status_code: int) -> ProviderErrorCategory:
     if status_code in (401, 403):
         return ProviderErrorCategory.AUTH_ERROR
+    if status_code == 402:
+        # DeepSeek 等厂商用 402 表示账户余额不足，不能归为普通参数错误。
+        return ProviderErrorCategory.QUOTA_EXCEEDED
     if status_code == 429:
         return ProviderErrorCategory.RATE_LIMIT
     if status_code >= 500:

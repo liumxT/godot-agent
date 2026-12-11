@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -38,3 +38,7 @@ class AgentInstanceActionRequest(BaseModel):
 class AgentResumeRequest(BaseModel):
     approval_id: str | None = Field(default=None, min_length=1)
     reason: str | None = Field(default=None, max_length=512)
+
+
+class BuiltinAgentPermissionRequest(BaseModel):
+    permission_ceiling: Literal["R2", "R3"]

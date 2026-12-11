@@ -38,6 +38,19 @@ _EXTRA_FIELDS = (
     "route",
     "task_id",
     "error_code",
+    # 关闭可观测性：只允许关闭流程使用的汇总字段，避免任意字段污染日志。
+    "overall_status",
+    "shutdown_status",
+    "shutdown_incomplete",
+    "incomplete",
+    "failed_steps",
+    "timed_out_steps",
+    "skipped_steps",
+    "failed_step_summary",
+    "timed_out_step_summary",
+    "skipped_step_names",
+    "failed_task_count",
+    "timed_out_task_count",
 ) + _CONTEXT_FIELDS
 
 LOG_FILE_NAME = "backend.log"

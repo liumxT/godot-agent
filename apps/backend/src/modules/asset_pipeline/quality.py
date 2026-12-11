@@ -251,14 +251,16 @@ class QualityControlService:
         failed = any(
             item.status == STATUS_FAILED and item.severity == SEVERITY_ERROR for item in findings
         )
-        status = QUALITY_MACHINE_FAILED if failed else QUALITY_MACHINE_PASSED
+        passed_count = sum(1 for item in findings if item.status == STATUS_PASSED)
         summary = {
             "total": len(findings),
-            "passed": sum(1 for item in findings if item.status == STATUS_PASSED),
+            "passed": passed_count,
             "failed": sum(1 for item in findings if item.status == STATUS_FAILED),
             "skipped": sum(1 for item in findings if item.status == STATUS_SKIPPED),
             "warnings": sum(1 for item in findings if item.severity == SEVERITY_WARNING),
         }
+        # 全部检查被跳过（或不支持检查）时没有任何通过证据，不得判定 MACHINE_PASSED。
+        status = QUALITY_MACHINE_FAILED if failed or passed_count == 0 else QUALITY_MACHINE_PASSED
         evidence = {
             "asset_category": scope.category,
             "version_content_hash": scope.content_hash,

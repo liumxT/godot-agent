@@ -63,7 +63,7 @@ func _initialize() -> bool:
 	if _editor_instance_id.is_empty():
 		_editor_instance_id = "edi_%012x" % (randi() % 0x1000000000000)
 	_backend_url = _to_websocket_url(str(context.get_config(
-		"backend_url", "http://127.0.0.1:8765"
+		"backend_url", "http://127.0.0.1:8877"
 	)))
 
 	_client = EditorBridgeClient.new()

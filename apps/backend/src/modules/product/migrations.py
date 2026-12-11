@@ -153,6 +153,9 @@ class ProductMigrationService:
     async def execute(self, run_id: str, *, confirmed: bool = False) -> dict[str, Any]:
         if not confirmed:
             raise ValidationFailed("数据库迁移必须由用户确认后执行")
+        if self._runner is None:
+            # 没有真实 runner 时不得“执行”，更不得标记 COMPLETED（杜绝只写状态的假成功）。
+            raise ValidationFailed("数据库迁移必须配置真实 runner")
         if self._backup is None:
             raise ValidationFailed("数据库迁移必须配置备份服务")
 

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import uuid
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
@@ -57,6 +59,9 @@ INSTALL_STEPS = (
     "verify",
 )
 
+PROJECT_FILE_NAME = "project.godot"
+PLUGIN_ENTRY = "res://addons/godot_ai_agent/plugin.cfg"
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -97,8 +102,53 @@ def _installation_dict(record: ProductInstallationModel) -> dict[str, Any]:
 
 
 class InstallationService:
-    def __init__(self, database: DatabaseService) -> None:
+    def __init__(self, database: DatabaseService, *, source_dir: str | None = None) -> None:
         self._database = database
+        self._source_dir = source_dir
+
+    @staticmethod
+    def _copy_tree(src: Path, dst: Path) -> list[str]:
+        """递归复制 src 下所有文件到 dst，返回相对路径清单，并校验复制结果真实存在。"""
+        if not src.exists():
+            raise ValidationFailed("复制源不存在", details={"source": str(src)})
+        copied: list[str] = []
+        for path in sorted(src.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(src)
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            copied.append(str(rel).replace("\\", "/"))
+        if not copied:
+            raise ValidationFailed("复制源为空", details={"source": str(src)})
+        for rel in copied:
+            if not (dst / rel).exists():
+                raise ValidationFailed("复制后文件缺失", details={"file": rel})
+        return copied
+
+    async def _missing_recorded_files(self, installation_id: str) -> list[str]:
+        """校验 copy_backend/install_plugin 步骤记录的文件是否真实存在于 install_dir。"""
+        async with self._database.session() as session:
+            installation = await InstallationRepository(session).get(installation_id)
+            if installation is None:
+                return []
+            install_dir = Path(installation.install_dir)
+            steps = await InstallationStepRepository(session).list_by_installation(installation_id)
+        missing: list[str] = []
+        for step in steps:
+            if step.step_name not in {"copy_backend", "install_plugin"}:
+                continue
+            if step.status != STEP_COMPLETED:
+                continue
+            try:
+                files = json.loads(step.files_json or "[]")
+            except TypeError, ValueError:
+                files = []
+            for rel in files:
+                if not (install_dir / rel).exists():
+                    missing.append(str(rel))
+        return missing
 
     # ------------------------------------------------------------------ preflight
     def preflight(
@@ -284,6 +334,14 @@ class InstallationService:
     ) -> dict[str, Any]:
         if status not in {STEP_PENDING, STEP_RUNNING, STEP_COMPLETED, STEP_FAILED}:
             raise ValidationFailed("未知的安装步骤状态", details={"status": status})
+        if (
+            status == STEP_COMPLETED
+            and step_name in {"copy_backend", "install_plugin"}
+            and not list(files)
+        ):
+            raise ValidationFailed(
+                "文件步骤标记完成必须提供真实复制的文件清单", details={"step_name": step_name}
+            )
         now = _now()
         async with self._database.session() as session, transaction(session):
             installation = await InstallationRepository(session).get(installation_id)
@@ -308,6 +366,76 @@ class InstallationService:
                 "status": step.status,
             }
 
+    async def run_file_step(
+        self, installation_id: str, step_name: str, *, source_dir: str | None = None
+    ) -> dict[str, Any]:
+        """真实执行 create_directories / copy_backend / install_plugin 并校验落盘结果。"""
+        if step_name not in {"create_directories", "copy_backend", "install_plugin"}:
+            raise ValidationFailed("不是文件操作步骤", details={"step_name": step_name})
+        async with self._database.session() as session:
+            installation = await InstallationRepository(session).get(installation_id)
+            if installation is None:
+                raise ValidationFailed(
+                    "安装记录不存在", details={"installation_id": installation_id}
+                )
+            install_dir = Path(installation.install_dir)
+            config_dir = Path(installation.config_dir)
+            log_dir = Path(installation.log_dir)
+            db_parent = Path(installation.database_path).parent
+
+        if step_name == "create_directories":
+            for directory in (install_dir, config_dir, log_dir, db_parent):
+                directory.mkdir(parents=True, exist_ok=True)
+            missing = [
+                str(d) for d in (install_dir, config_dir, log_dir, db_parent) if not d.is_dir()
+            ]
+            if missing:
+                await self.record_step(
+                    installation_id,
+                    step_name=step_name,
+                    status=STEP_FAILED,
+                    detail=f"目录创建失败: {missing}",
+                )
+                raise ValidationFailed("目录创建失败", details={"missing": missing})
+            return await self.record_step(
+                installation_id, step_name=step_name, status=STEP_COMPLETED, detail="目录已创建"
+            )
+
+        effective = (
+            Path(source_dir)
+            if source_dir
+            else (Path(self._source_dir) if self._source_dir else None)
+        )
+        if effective is None:
+            await self.record_step(
+                installation_id,
+                step_name=step_name,
+                status=STEP_FAILED,
+                detail="缺少文件复制源目录",
+            )
+            raise ValidationFailed("缺少文件复制源目录", details={"step_name": step_name})
+        if step_name == "copy_backend":
+            src, dst = effective / "backend", install_dir
+        else:
+            src, dst = effective / "plugin", install_dir / "addons" / "godot_ai_agent"
+        try:
+            copied = self._copy_tree(src, dst)
+        except ValidationFailed:
+            await self.record_step(
+                installation_id, step_name=step_name, status=STEP_FAILED, detail="文件复制失败"
+            )
+            raise
+        # 统一记录为相对 install_dir 的路径，便于 verify 落盘校验。
+        rel_base = dst.relative_to(install_dir)
+        files = [str(rel_base / rel).replace("\\", "/") for rel in copied]
+        return await self.record_step(
+            installation_id,
+            step_name=step_name,
+            status=STEP_COMPLETED,
+            detail="文件已复制",
+            files=files,
+        )
+
     async def verify(self, installation_id: str, verification: Mapping[str, Any]) -> dict[str, Any]:
         checks: list[dict[str, str]] = []
         for key in VERIFICATION_KEYS:
@@ -318,6 +446,23 @@ class InstallationService:
                 checks.append(_check(key, PASS, "通过"))
             else:
                 checks.append(_check(key, "FAILED", "检查未通过", "查看安装日志并执行恢复"))
+
+        # 不信任上报的 True：重新校验 copy_backend/install_plugin 记录的文件是否真实存在。
+        missing = await self._missing_recorded_files(installation_id)
+        if missing:
+            detail = "已复制文件缺失: " + ", ".join(missing[:5])
+            replaced = False
+            for check in checks:
+                if check["key"] == "plugin_files_complete":
+                    check["status"] = "FAILED"
+                    check["detail"] = detail
+                    check["recovery"] = "重新执行安装或恢复"
+                    replaced = True
+                    break
+            if not replaced:
+                checks.append(
+                    _check("plugin_files_complete", "FAILED", detail, "重新执行安装或恢复")
+                )
 
         statuses = {item["status"] for item in checks}
         if "FAILED" in statuses:
@@ -394,6 +539,79 @@ class InstallationService:
             }
 
     # ------------------------------------------------------------ plugin install
+    def _enable_plugin_in_project(self, project_dir: str) -> dict[str, Any]:
+        """在 project.godot 的 [editor_plugins] 中启用插件。
+
+        只修改该段，保留原有换行与编码；写入前首次备份到
+        ``project.godot.godot_ai_agent.bak``。项目缺少 project.godot 时不视为
+        安装失败，由调用方通过 ``plugin_enabled=False`` 上报。
+        """
+        project_file = Path(project_dir) / PROJECT_FILE_NAME
+        if not project_file.is_file():
+            return {
+                "plugin_enabled": False,
+                "project_file_updated": False,
+                "enable_reason": "PROJECT_FILE_MISSING",
+            }
+        try:
+            original = project_file.read_bytes()
+            text = original.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValidationFailed("project.godot 不可读或不是 UTF-8 编码") from exc
+
+        if PLUGIN_ENTRY in text:
+            return {
+                "plugin_enabled": True,
+                "project_file_updated": False,
+                "enable_reason": "ALREADY_ENABLED",
+            }
+
+        newline = "\r\n" if "\r\n" in text else "\n"
+        section_match = re.search(r"(?m)^\[editor_plugins\][ \t]*$", text)
+        enabled_match = re.search(r"(?m)^enabled=PackedStringArray\((.*)\)[ \t]*$", text)
+        if section_match is not None:
+            if enabled_match is not None:
+                inner = enabled_match.group(1)
+                new_inner = (
+                    inner.rstrip() + f', "{PLUGIN_ENTRY}"' if inner.strip() else f'"{PLUGIN_ENTRY}"'
+                )
+                text = (
+                    text[: enabled_match.start()]
+                    + f"enabled=PackedStringArray({new_inner})"
+                    + text[enabled_match.end() :]
+                )
+            else:
+                insert_at = section_match.end()
+                text = (
+                    text[:insert_at]
+                    + newline
+                    + f'enabled=PackedStringArray("{PLUGIN_ENTRY}")'
+                    + text[insert_at:]
+                )
+        else:
+            if not text.endswith(newline):
+                text += newline
+            text += (
+                newline
+                + "[editor_plugins]"
+                + newline
+                + f'enabled=PackedStringArray("{PLUGIN_ENTRY}")'
+                + newline
+            )
+
+        backup = project_file.with_name(PROJECT_FILE_NAME + ".godot_ai_agent.bak")
+        if not backup.exists():
+            backup.write_bytes(original)
+        try:
+            project_file.write_bytes(text.encode("utf-8"))
+        except OSError as exc:
+            raise ValidationFailed("project.godot 写入失败，请关闭 Godot 编辑器后重试") from exc
+        return {
+            "plugin_enabled": True,
+            "project_file_updated": True,
+            "enable_reason": "ENABLED",
+        }
+
     def plugin_install_plan(
         self,
         *,
@@ -441,9 +659,22 @@ class InstallationService:
         *,
         confirmed: bool,
         overwrite_user_modified: bool = False,
+        source_dir: str | None = None,
     ) -> dict[str, Any]:
         if plan.get("action") == "SKIP":
-            return {"applied": False, "reason": "无需安装"}
+            result: dict[str, Any] = {"applied": False, "reason": "无需安装"}
+            project_dir = plan.get("project_dir")
+            if project_dir:
+                result.update(self._enable_plugin_in_project(str(project_dir)))
+            else:
+                result.update(
+                    {
+                        "plugin_enabled": False,
+                        "project_file_updated": False,
+                        "enable_reason": "PROJECT_DIR_MISSING",
+                    }
+                )
+            return result
         if plan.get("requires_confirmation") and not confirmed:
             raise ValidationFailed("Plugin 安装需要用户确认")
         if plan.get("action") == "CONFLICT" and not overwrite_user_modified:
@@ -451,13 +682,38 @@ class InstallationService:
                 "检测到用户修改过的 Plugin 文件，拒绝覆盖",
                 details={"conflicts": plan.get("conflicts", [])},
             )
+        project_dir = plan.get("project_dir")
+        if not project_dir:
+            raise ValidationFailed("缺少 Godot 项目目录")
+        effective = (
+            Path(source_dir)
+            if source_dir
+            else (Path(self._source_dir) if self._source_dir else None)
+        )
+        if effective is None:
+            raise ValidationFailed("缺少 Plugin 源目录，无法执行真实安装")
+        target = Path(project_dir) / "addons" / "godot_ai_agent"
+        if target.exists() and overwrite_user_modified:
+            backup = target.with_name(target.name + f".bak.{int(_now().timestamp())}")
+            target.rename(backup)
+        files = self._copy_tree(effective / "plugin", target)
+        if not (target / "plugin.cfg").exists():
+            raise ValidationFailed("Plugin 安装后缺少 plugin.cfg", details={"target": str(target)})
+        enable_result = self._enable_plugin_in_project(str(project_dir))
         return {
             "applied": True,
-            "project_dir": plan.get("project_dir"),
+            "project_dir": str(project_dir),
             "backup": plan.get("backup", []),
             "overwrote_user_modified": bool(
                 plan.get("action") == "CONFLICT" and overwrite_user_modified
             ),
+            "files": files,
+            "plugin_enabled": enable_result["plugin_enabled"],
+            "project_file_updated": enable_result["project_file_updated"],
+            "enable_reason": enable_result["enable_reason"],
+            "changed_project_files": [PROJECT_FILE_NAME]
+            if enable_result["project_file_updated"]
+            else [],
         }
 
     # --------------------------------------------------------------- first run

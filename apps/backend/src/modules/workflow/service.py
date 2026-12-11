@@ -1114,6 +1114,7 @@ class WorkflowRecoveryService:
         now = self._clock()
         recovered_attempts = 0
         recovered_workflows = 0
+        recovered_nodes = 0
         task_targets: list[tuple[str, str]] = []
         async with self._database.session() as session, transaction(session):
             attempts = TaskAttemptRepository(session)
@@ -1134,10 +1135,22 @@ class WorkflowRecoveryService:
                     WorkflowInstanceModel.status.in_(("RUNNING", "PAUSING", "RESUMING"))
                 )
             )
+            nodes = WorkflowNodeInstanceRepository(session)
             for instance in rows.all():
-                if INSTANCE_BLOCKED in INSTANCE_TRANSITIONS.get(instance.status, frozenset()):
-                    instance.status = INSTANCE_BLOCKED
-                    recovered_workflows += 1
+                target = WORKFLOW_RECOVERY_TARGETS.get(instance.status)
+                if target is None or target not in INSTANCE_TRANSITIONS.get(
+                    instance.status, frozenset()
+                ):
+                    continue
+                # 中断的 RUNNING 节点必须收敛，否则 Workflow 恢复后永远无法继续推进。
+                for node in await nodes.list_by_instance(instance.instance_id):
+                    if node.status == NODE_RUNNING:
+                        node.status = NODE_FAILED
+                        node.completed_at = now
+                        node.error_ref = RECOVERY_INTERRUPTED_NODE
+                        recovered_nodes += 1
+                instance.status = target
+                recovered_workflows += 1
             await session.flush()
         for task_id, target in task_targets:
             if target == "BLOCKED":
@@ -1153,11 +1166,21 @@ class WorkflowRecoveryService:
             "recovered_attempts": recovered_attempts,
             "recovered_tasks": len(task_targets),
             "recovered_workflows": recovered_workflows,
+            "recovered_nodes": recovered_nodes,
         }
         log_event(
             self._logger, logging.WARNING, "workflow_recovery_completed", component="workflow"
         )
         return report
+
+
+RECOVERY_INTERRUPTED_NODE = "RECOVERED_INTERRUPTED"
+
+WORKFLOW_RECOVERY_TARGETS: dict[str, str] = {
+    "RUNNING": INSTANCE_BLOCKED,
+    "PAUSING": INSTANCE_PAUSED,
+    "RESUMING": INSTANCE_FAILED,
+}
 
 
 TASK_TRANSITIONS_FOR_RECOVERY: dict[str, frozenset[str]] = {

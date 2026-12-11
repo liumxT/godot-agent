@@ -49,6 +49,14 @@ ALLOWED_EXECUTABLES = frozenset(
     }
 )
 
+
+def is_allowed_executable(name: str) -> bool:
+    """官方发行包按版本命名（如 ``Godot_v4.5.1-stable_win64_console.exe``）。"""
+
+    normalized = name.lower()
+    return normalized in ALLOWED_EXECUTABLES or normalized.startswith("godot_v")
+
+
 _REDACTIONS = (
     (re.compile(r"sk-[A-Za-z0-9]{20,}"), "sk-***"),
     (re.compile(r"(?i)(password|secret|token|api[_-]?key)(\s*[=:]\s*)\S+"), r"\1\2***"),
@@ -116,7 +124,7 @@ class LocalProcessExecutor:
 
     async def run(self, command: BuildCommand) -> ExecutionResult:
         executable = Path(command.argv[0]).name.lower()
-        if executable not in ALLOWED_EXECUTABLES:
+        if not is_allowed_executable(executable):
             raise ValidationFailed("可执行文件不在白名单内", details={"executable": executable})
         started_at = utcnow()
         try:

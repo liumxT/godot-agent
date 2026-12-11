@@ -60,12 +60,28 @@ def _smoke_view(entity: SmokeTestResultModel) -> SmokeTestView:
     )
 
 
+def _check_substantiated(check: dict[str, Any]) -> bool:
+    """检查是否携带可追溯证据（防仅凭 status 字段自报通过）。"""
+
+    return bool(check.get("evidence_reference") or check.get("evidence_hash"))
+
+
 def evaluate_checks(checks: list[dict[str, Any]]) -> str:
-    """根据已执行检查计算整体状态，未执行不计为通过。"""
+    """根据已执行检查计算整体状态。
+
+    仅有自报 ``status=PASSED`` 而无 ``evidence_reference`` / ``evidence_hash``
+    的检查不计为通过；未执行不计为通过。
+    """
 
     if not checks:
         return SMOKE_SKIPPED
-    statuses = [str(check.get("status", "UNKNOWN")).upper() for check in checks]
+    statuses: list[str] = []
+    for check in checks:
+        raw = str(check.get("status", "UNKNOWN")).upper()
+        if raw == SMOKE_PASSED and not _check_substantiated(check):
+            statuses.append("UNSUBSTANTIATED")
+        else:
+            statuses.append(raw)
     if SMOKE_FAILED in statuses:
         return SMOKE_FAILED
     if all(status == SMOKE_PASSED for status in statuses):
@@ -74,16 +90,16 @@ def evaluate_checks(checks: list[dict[str, Any]]) -> str:
 
 
 class ArtifactVerificationService:
-    """制品验证门禁：先核对内容哈希，再迁移验证状态。"""
+    """制品验证门禁：先按真实落盘内容核对哈希，再迁移验证状态。"""
 
     def __init__(self, database: DatabaseService, *, artifacts: ArtifactRegistryService) -> None:
         self._database = database
         self._artifacts = artifacts
 
     async def verify_artifact(self, artifact_id: str, files: list[dict[str, Any]]) -> Any:
-        artifact = await self._artifacts.get_artifact(artifact_id)
-        await self._artifacts.verify_integrity(artifact_id, files)
-        return await self._artifacts.mark_verified(artifact.artifact_id)
+        # files 仅供参考展示；真实哈希以磁盘内容为准，不接受调用方自报。
+        await self._artifacts.verify_content_on_disk(artifact_id)
+        return await self._artifacts.mark_verified(artifact_id)
 
 
 class SmokeTestService:
@@ -94,9 +110,33 @@ class SmokeTestService:
         database: DatabaseService,
         *,
         provenance: BuildProvenanceService | None = None,
+        artifacts: ArtifactRegistryService | None = None,
+        packages: Any = None,
     ) -> None:
         self._database = database
         self._provenance = provenance
+        self._artifacts = artifacts
+        self._packages = packages
+
+    async def _assert_owned(
+        self, *, project_id: str, artifact_id: str | None, package_id: str | None
+    ) -> None:
+        """冒烟测试绑定的制品/交付包必须归属该项目，防止跨项目串用。"""
+
+        if artifact_id and self._artifacts is not None:
+            artifact = await self._artifacts.get_artifact(artifact_id)
+            if artifact.project_id != project_id:
+                raise ValidationFailed(
+                    "冒烟测试制品不属于该项目",
+                    details={"artifact_id": artifact_id, "project_id": project_id},
+                )
+        if package_id and self._packages is not None:
+            package = await self._packages.get_package(package_id)
+            if package.project_id != project_id:
+                raise ValidationFailed(
+                    "冒烟测试交付包不属于该项目",
+                    details={"package_id": package_id, "project_id": project_id},
+                )
 
     async def record_smoke_test(
         self,
@@ -113,6 +153,9 @@ class SmokeTestService:
             raise ValidationFailed("冒烟测试必须关联制品或交付包")
         if duration_ms < 0:
             raise ValidationFailed("duration_ms 不能为负")
+        await self._assert_owned(
+            project_id=project_id, artifact_id=artifact_id, package_id=package_id
+        )
         status = evaluate_checks(checks)
         if status not in SMOKE_STATUSES:
             raise ArtifactVerificationInvalid("冒烟测试状态非法")

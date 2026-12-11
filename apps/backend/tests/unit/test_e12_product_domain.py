@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from core.errors import ValidationFailed
@@ -73,7 +75,7 @@ def test_component_manifest_declares_every_component_version() -> None:
     assert manifest["game_artifact_version_domain"] == "game_artifact"
     declared = declared_component_versions()
     assert set(declared) == {item.component_id for item in COMPONENTS}
-    assert declared["database_schema"] == "000033"
+    assert declared["database_schema"] == "000035"
     assert declared["godot_plugin"] == "0.1.0"
     assert all(declared.values())
 
@@ -97,7 +99,7 @@ def test_verified_environment_passes_and_matrix_is_versioned() -> None:
             "backend_version": "1.0.0",
             "plugin_version": "0.1.0",
             "protocol_version": "1.0.0",
-            "database_schema": "000033",
+            "database_schema": "000035",
             "credential_store": True,
             "disk_free_gb": 20,
             "python_version": "3.14.0",
@@ -123,7 +125,7 @@ def test_unsupported_platform_and_protocol_are_rejected() -> None:
             "architecture": "x86_64",
             "godot_version": "3.5.0",
             "protocol_version": "2.0.0",
-            "database_schema": "000033",
+            "database_schema": "000035",
         }
     )
     statuses = {item.key: item.status for item in report.checks}
@@ -135,10 +137,10 @@ def test_unsupported_platform_and_protocol_are_rejected() -> None:
 
 def test_schema_newer_than_product_fails_and_older_warns() -> None:
     newer = {
-        item.key: item.status for item in check_component_compatibility(database_schema="000034")
+        item.key: item.status for item in check_component_compatibility(database_schema="000036")
     }
     older = {
-        item.key: item.status for item in check_component_compatibility(database_schema="000030")
+        item.key: item.status for item in check_component_compatibility(database_schema="000034")
     }
     assert newer["database_schema"] == FAILED
     assert older["database_schema"] == WARNING
@@ -181,22 +183,38 @@ def test_installation_preflight_rejects_missing_required_components(tmp_path) ->
     assert report["can_install"] is False
 
 
-def test_plugin_install_plan_never_overwrites_user_changes() -> None:
+def test_plugin_install_plan_never_overwrites_user_changes(tmp_path: Path) -> None:
     service = InstallationService(None)  # type: ignore[arg-type]
+    source = tmp_path / "bundle"
+    (source / "plugin").mkdir(parents=True)
+    (source / "plugin" / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    (source / "plugin" / "plugin.gd").write_text("extends Node\n", encoding="utf-8")
+
+    project = tmp_path / "game"
+    target = project / "addons" / "godot_ai_agent"
+    target.mkdir(parents=True)
+    (target / "plugin.cfg").write_text("user-modified\n", encoding="utf-8")
+
     conflict = service.plugin_install_plan(
-        project_dir="D:/game",
+        project_dir=str(project),
         plugin_version="0.2.0",
         existing_version="0.1.0",
         modified_files=["addons/godot_ai_agent/plugin.cfg"],
     )
     assert conflict["action"] == "CONFLICT"
     assert conflict["overwrite_user_modified"] is False
+    # 未授权覆盖时拒绝（在任何文件写入之前）。
     with pytest.raises(ValidationFailed):
         service.apply_plugin_install(conflict, confirmed=True)
 
-    applied = service.apply_plugin_install(conflict, confirmed=True, overwrite_user_modified=True)
+    # 授权覆盖时必须真实复制并校验目标文件存在，applied=True 才成立。
+    applied = service.apply_plugin_install(
+        conflict, confirmed=True, overwrite_user_modified=True, source_dir=str(source)
+    )
     assert applied["applied"] is True
     assert applied["overwrote_user_modified"] is True
+    assert (target / "plugin.cfg").read_text(encoding="utf-8") == "[plugin]\n"
+    assert (target / "plugin.gd").exists()
 
 
 def test_plugin_install_plan_skip_and_unconfirmed_apply() -> None:
@@ -211,6 +229,68 @@ def test_plugin_install_plan_skip_and_unconfirmed_apply() -> None:
     assert fresh["action"] == "INSTALL"
     with pytest.raises(ValidationFailed):
         service.apply_plugin_install(fresh, confirmed=False)
+
+
+def _make_plugin_bundle(root: Path) -> Path:
+    source = root / "bundle" / "plugin"
+    source.mkdir(parents=True)
+    (source / "plugin.cfg").write_text('[plugin]\nversion="0.2.0"\n', encoding="utf-8")
+    (source / "plugin.gd").write_text("extends EditorPlugin\n", encoding="utf-8")
+    return root / "bundle"
+
+
+def test_apply_plugin_install_enables_plugin_in_project_godot(tmp_path: Path) -> None:
+    service = InstallationService(None)  # type: ignore[arg-type]
+    source = _make_plugin_bundle(tmp_path)
+    project = tmp_path / "game"
+    project.mkdir()
+    project_file = project / "project.godot"
+    project_file.write_text(
+        'config_version=5\n\n[application]\nconfig/name="Demo"\n', encoding="utf-8"
+    )
+
+    plan = service.plugin_install_plan(project_dir=str(project), plugin_version="0.2.0")
+    applied = service.apply_plugin_install(plan, confirmed=True, source_dir=str(source))
+    assert applied["applied"] is True
+    assert applied["plugin_enabled"] is True
+    assert applied["project_file_updated"] is True
+    assert applied["changed_project_files"] == ["project.godot"]
+
+    updated = project_file.read_text(encoding="utf-8")
+    assert "[editor_plugins]" in updated
+    assert "res://addons/godot_ai_agent/plugin.cfg" in updated
+    assert (project / "project.godot.godot_ai_agent.bak").exists()
+
+    # 重复安装：SKIP 分支保持幂等，不再写 project.godot。
+    again = service.plugin_install_plan(
+        project_dir=str(project), plugin_version="0.2.0", existing_version="0.2.0"
+    )
+    assert again["action"] == "SKIP"
+    result = service.apply_plugin_install(again, confirmed=False)
+    assert result["applied"] is False
+    assert result["plugin_enabled"] is True
+    assert result["project_file_updated"] is False
+    assert project_file.read_text(encoding="utf-8") == updated
+
+
+def test_apply_plugin_install_appends_to_existing_enabled_array(tmp_path: Path) -> None:
+    service = InstallationService(None)  # type: ignore[arg-type]
+    source = _make_plugin_bundle(tmp_path)
+    project = tmp_path / "game"
+    project.mkdir()
+    project_file = project / "project.godot"
+    project_file.write_text(
+        "config_version=5\n\n[editor_plugins]\n"
+        'enabled=PackedStringArray("res://addons/other/plugin.cfg")\n',
+        encoding="utf-8",
+    )
+
+    plan = service.plugin_install_plan(project_dir=str(project), plugin_version="0.2.0")
+    applied = service.apply_plugin_install(plan, confirmed=True, source_dir=str(source))
+    assert applied["plugin_enabled"] is True
+    updated = project_file.read_text(encoding="utf-8")
+    assert "res://addons/other/plugin.cfg" in updated
+    assert "res://addons/godot_ai_agent/plugin.cfg" in updated
 
 
 def test_first_run_wizard_tracks_required_context() -> None:

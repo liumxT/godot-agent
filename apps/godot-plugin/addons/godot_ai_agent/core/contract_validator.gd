@@ -123,6 +123,52 @@ const RUNTIME_FIELDS := [
 ]
 const UNSAVED_RESOURCE_FIELDS := ["path", "resource_type"]
 
+const CHAT_SESSION_ID_PATTERN := "^chs_[a-z0-9]{12}$"
+const CHAT_MESSAGE_ID_PATTERN := "^msg_[a-z0-9]{12}$"
+const CHAT_TOOL_CALL_ID_PATTERN := "^tcl_[a-z0-9]{12}$"
+const CHAT_APPROVAL_ID_PATTERN := "^apr_[a-z0-9]{12}$"
+const TOOL_NAME_PATTERN := "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+const CHAT_ERROR_CODE_PATTERN := "^[A-Z][A-Z0-9_]{2,63}$"
+const CHAT_SESSION_STATUSES := ["ACTIVE", "ARCHIVED", "EXPIRED"]
+const CHAT_ROLES := ["user", "assistant", "system", "tool"]
+const CHAT_MESSAGE_STATUSES := ["PENDING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"]
+const CHAT_TOOL_CALL_STATUSES := [
+	"PENDING", "APPROVED", "DENIED", "RUNNING", "COMPLETED", "FAILED",
+]
+const CHAT_STREAM_TYPES := [
+	"chat.started", "chat.delta", "chat.tool_call", "chat.approval_required",
+	"chat.usage", "chat.completed", "chat.failed", "chat.cancelled",
+]
+const CHAT_RISK_LEVELS := ["low", "medium", "high"]
+const CHAT_APPROVAL_OPTIONS := ["allow_once", "allow_session", "deny"]
+
+const CHAT_SESSION_FIELDS := [
+	"session_id", "project_id", "client_id", "title", "status", "model",
+	"created_at", "updated_at", "expires_at", "message_count",
+]
+const CHAT_MESSAGE_FIELDS := [
+	"message_id", "session_id", "role", "content", "status", "created_at",
+	"referenced_files", "tool_calls", "usage", "error_code",
+]
+const CHAT_TOOL_CALL_FIELDS := ["tool_call_id", "tool_name", "arguments", "status"]
+const CHAT_USAGE_FIELDS := ["input_tokens", "output_tokens", "total_tokens", "estimated_cost"]
+const CHAT_STREAM_EVENT_FIELDS := [
+	"protocol_version", "event_id", "session_id", "message_id", "sequence",
+	"type", "timestamp", "payload",
+]
+const CHAT_APPROVAL_FIELDS := [
+	"approval_id", "session_id", "tool_call_id", "tool_name", "risk_level",
+	"target_path", "summary", "diff_preview", "sensitive", "options",
+	"reason_required", "expires_at",
+]
+const CHAT_CREATE_REQUEST_FIELDS := ["project_id", "title", "model", "retention_days"]
+const CHAT_SEND_REQUEST_FIELDS := [
+	"content", "client_message_id", "referenced_files", "model", "budget",
+]
+const CHAT_BUDGET_FIELDS := ["max_tokens", "max_cost"]
+const CHAT_DECISION_FIELDS := ["approval_id", "decision", "reason"]
+
+
 static var _regex_cache: Dictionary = {}
 
 
@@ -610,6 +656,308 @@ static func _validate_editor_state_fields(d: Dictionary, errors: Array) -> void:
 		errors.append("run_status is not a known status")
 	if d.has("import_status") and not IMPORT_STATUSES.has(str(d["import_status"])):
 		errors.append("import_status is not a known status")
+
+
+static func validate_chat_session(data: Variant) -> Array:
+	var errors: Array = []
+	if typeof(data) != TYPE_DICTIONARY:
+		errors.append("chat session must be an object")
+		return errors
+	var d: Dictionary = data
+	for name in CHAT_SESSION_FIELDS:
+		if name == "title" or name == "expires_at":
+			continue
+		if not d.has(name):
+			errors.append("missing required field: %s" % name)
+	_check_pattern_field(d, "session_id", CHAT_SESSION_ID_PATTERN, errors)
+	_check_pattern_field(d, "project_id", PROJECT_ID_PATTERN, errors)
+	_check_pattern_field(d, "client_id", CLIENT_ID_PATTERN, errors)
+	_check_nullable_string(d, "title", 200, errors)
+	if d.has("status") and not CHAT_SESSION_STATUSES.has(str(d["status"])):
+		errors.append("status is not a known chat session status")
+	if d.has("model"):
+		var model: Variant = d["model"]
+		if typeof(model) != TYPE_STRING or str(model).is_empty() or str(model).length() > 128:
+			errors.append("model must be a non-empty string")
+	_check_timestamp_field(d, "created_at", errors)
+	_check_timestamp_field(d, "updated_at", errors)
+	_check_nullable_timestamp_field(d, "expires_at", errors)
+	_check_integer_field(d, "message_count", 0, errors)
+	_check_unknown(d, CHAT_SESSION_FIELDS, errors)
+	return errors
+
+
+static func validate_chat_message(data: Variant) -> Array:
+	var errors: Array = []
+	if typeof(data) != TYPE_DICTIONARY:
+		errors.append("chat message must be an object")
+		return errors
+	var d: Dictionary = data
+	for name in [
+		"message_id", "session_id", "role", "content", "status",
+		"created_at", "referenced_files",
+	]:
+		if not d.has(name):
+			errors.append("missing required field: %s" % name)
+	_check_pattern_field(d, "message_id", CHAT_MESSAGE_ID_PATTERN, errors)
+	_check_pattern_field(d, "session_id", CHAT_SESSION_ID_PATTERN, errors)
+	if d.has("role") and not CHAT_ROLES.has(str(d["role"])):
+		errors.append("role is not a known chat role")
+	if d.has("content"):
+		var content: Variant = d["content"]
+		if typeof(content) != TYPE_STRING:
+			errors.append("content must be a string")
+		elif str(content).length() > 32000:
+			errors.append("content is too long")
+	if d.has("status") and not CHAT_MESSAGE_STATUSES.has(str(d["status"])):
+		errors.append("status is not a known message status")
+	_check_timestamp_field(d, "created_at", errors)
+	if d.has("referenced_files"):
+		_check_resource_array(d, "referenced_files", 64, errors)
+	_check_chat_tool_calls(d, errors)
+	_check_chat_usage(d, errors)
+	_check_pattern_or_null(d, "error_code", CHAT_ERROR_CODE_PATTERN, errors)
+	_check_unknown(d, CHAT_MESSAGE_FIELDS, errors)
+	return errors
+
+
+static func validate_chat_stream_event(data: Variant) -> Array:
+	var errors: Array = []
+	if typeof(data) != TYPE_DICTIONARY:
+		errors.append("chat stream event must be an object")
+		return errors
+	var d: Dictionary = data
+	_check_protocol_version(d, errors)
+	_check_required_id(d, "event_id", errors)
+	_check_pattern_field(d, "session_id", CHAT_SESSION_ID_PATTERN, errors)
+	_check_pattern_or_null(d, "message_id", CHAT_MESSAGE_ID_PATTERN, errors)
+	_check_required_integer(d, "sequence", 0, errors)
+	if not d.has("type"):
+		errors.append("missing required field: type")
+	elif not CHAT_STREAM_TYPES.has(str(d["type"])):
+		errors.append("type is not a known chat stream event type")
+	_check_timestamp(d, errors)
+	_check_object(d, "payload", errors)
+	_check_unknown(d, CHAT_STREAM_EVENT_FIELDS, errors)
+	return errors
+
+
+static func validate_chat_approval(data: Variant) -> Array:
+	var errors: Array = []
+	if typeof(data) != TYPE_DICTIONARY:
+		errors.append("chat approval must be an object")
+		return errors
+	var d: Dictionary = data
+	for name in CHAT_APPROVAL_FIELDS:
+		if not d.has(name):
+			errors.append("missing required field: %s" % name)
+	_check_pattern_field(d, "approval_id", CHAT_APPROVAL_ID_PATTERN, errors)
+	_check_pattern_field(d, "session_id", CHAT_SESSION_ID_PATTERN, errors)
+	_check_pattern_field(d, "tool_call_id", CHAT_TOOL_CALL_ID_PATTERN, errors)
+	_check_pattern_field(d, "tool_name", TOOL_NAME_PATTERN, errors)
+	if d.has("risk_level") and not CHAT_RISK_LEVELS.has(str(d["risk_level"])):
+		errors.append("risk_level must be low, medium or high")
+	_check_pattern_field(d, "target_path", RESOURCE_PATH_PATTERN, errors)
+	if d.has("summary"):
+		var summary: Variant = d["summary"]
+		if typeof(summary) != TYPE_STRING or str(summary).is_empty():
+			errors.append("summary must be a non-empty string")
+		elif str(summary).length() > 2000:
+			errors.append("summary is too long")
+	_check_nullable_string(d, "diff_preview", 20000, errors)
+	_check_bool_field(d, "sensitive", errors)
+	_check_chat_options(d, errors)
+	_check_bool_field(d, "reason_required", errors)
+	_check_timestamp_field(d, "expires_at", errors)
+	_check_unknown(d, CHAT_APPROVAL_FIELDS, errors)
+	return errors
+
+
+static func validate_chat_request(data: Variant) -> Array:
+	var errors: Array = []
+	if typeof(data) != TYPE_DICTIONARY:
+		errors.append("chat request must be an object")
+		return errors
+	var d: Dictionary = data
+	if d.has("project_id"):
+		_validate_chat_create_request(d, errors)
+	elif d.has("content"):
+		_validate_chat_send_request(d, errors)
+	elif d.has("approval_id"):
+		_validate_chat_decision(d, errors)
+	else:
+		errors.append("chat request must be create, send or approval decision")
+	return errors
+
+
+static func _validate_chat_create_request(d: Dictionary, errors: Array) -> void:
+	_check_pattern_field(d, "project_id", PROJECT_ID_PATTERN, errors)
+	_check_nullable_string(d, "title", 200, errors)
+	_check_nullable_string(d, "model", 128, errors)
+	if d.has("retention_days") and typeof(d["retention_days"]) != TYPE_NIL:
+		_check_integer_field(d, "retention_days", 1, errors, 90)
+	_check_unknown(d, CHAT_CREATE_REQUEST_FIELDS, errors)
+
+
+static func _validate_chat_send_request(d: Dictionary, errors: Array) -> void:
+	if d.has("content"):
+		var content: Variant = d["content"]
+		if typeof(content) != TYPE_STRING or str(content).is_empty():
+			errors.append("content must be a non-empty string")
+		elif str(content).length() > 32000:
+			errors.append("content is too long")
+	if d.has("client_message_id") and typeof(d["client_message_id"]) != TYPE_NIL:
+		_check_id_value("client_message_id", d["client_message_id"], errors)
+	if d.has("referenced_files"):
+		_check_resource_array(d, "referenced_files", 64, errors)
+	_check_nullable_string(d, "model", 128, errors)
+	_check_chat_budget(d, errors)
+	_check_unknown(d, CHAT_SEND_REQUEST_FIELDS, errors)
+
+
+static func _validate_chat_decision(d: Dictionary, errors: Array) -> void:
+	_check_pattern_field(d, "approval_id", CHAT_APPROVAL_ID_PATTERN, errors)
+	if not d.has("decision"):
+		errors.append("missing required field: decision")
+	elif not CHAT_APPROVAL_OPTIONS.has(str(d["decision"])):
+		errors.append("decision must be allow_once, allow_session or deny")
+	_check_nullable_string(d, "reason", 1000, errors)
+	_check_unknown(d, CHAT_DECISION_FIELDS, errors)
+
+
+static func _check_chat_tool_calls(d: Dictionary, errors: Array) -> void:
+	if not d.has("tool_calls"):
+		return
+	var value: Variant = d["tool_calls"]
+	if typeof(value) != TYPE_ARRAY:
+		errors.append("tool_calls must be an array")
+		return
+	if value.size() > 32:
+		errors.append("tool_calls has too many items")
+	for index in value.size():
+		var item: Variant = value[index]
+		if typeof(item) != TYPE_DICTIONARY:
+			errors.append("tool_calls[%d] must be an object" % index)
+			continue
+		var call: Dictionary = item
+		for field in CHAT_TOOL_CALL_FIELDS:
+			if not call.has(field):
+				errors.append("tool_calls[%d] missing required field: %s" % [index, field])
+		_check_pattern_field(call, "tool_call_id", CHAT_TOOL_CALL_ID_PATTERN, errors)
+		_check_pattern_field(call, "tool_name", TOOL_NAME_PATTERN, errors)
+		if call.has("arguments") and typeof(call["arguments"]) != TYPE_DICTIONARY:
+			errors.append("tool_calls[%d].arguments must be an object" % index)
+		if call.has("status") and not CHAT_TOOL_CALL_STATUSES.has(str(call["status"])):
+			errors.append("tool_calls[%d].status is unknown" % index)
+		_check_unknown(call, CHAT_TOOL_CALL_FIELDS, errors)
+
+
+static func _check_chat_usage(d: Dictionary, errors: Array) -> void:
+	if not d.has("usage") or typeof(d["usage"]) == TYPE_NIL:
+		return
+	var value: Variant = d["usage"]
+	if typeof(value) != TYPE_DICTIONARY:
+		errors.append("usage must be an object or null")
+		return
+	var usage: Dictionary = value
+	for field in CHAT_USAGE_FIELDS:
+		if not usage.has(field):
+			errors.append("usage missing required field: %s" % field)
+	_check_number_field(usage, "input_tokens", 0.0, errors, true)
+	_check_number_field(usage, "output_tokens", 0.0, errors, true)
+	_check_number_field(usage, "total_tokens", 0.0, errors, true)
+	_check_number_field(usage, "estimated_cost", 0.0, errors, false)
+	_check_unknown(usage, CHAT_USAGE_FIELDS, errors)
+
+
+static func _check_chat_budget(d: Dictionary, errors: Array) -> void:
+	if not d.has("budget") or typeof(d["budget"]) == TYPE_NIL:
+		return
+	var value: Variant = d["budget"]
+	if typeof(value) != TYPE_DICTIONARY:
+		errors.append("budget must be an object or null")
+		return
+	var budget: Dictionary = value
+	for field in CHAT_BUDGET_FIELDS:
+		if not budget.has(field):
+			errors.append("budget missing required field: %s" % field)
+	if budget.has("max_tokens") and typeof(budget["max_tokens"]) != TYPE_NIL:
+		_check_integer_field(budget, "max_tokens", 1, errors)
+	if budget.has("max_cost") and typeof(budget["max_cost"]) != TYPE_NIL:
+		_check_number_field(budget, "max_cost", 0.0, errors, false)
+	_check_unknown(budget, CHAT_BUDGET_FIELDS, errors)
+
+
+static func _check_chat_options(d: Dictionary, errors: Array) -> void:
+	if not d.has("options"):
+		return
+	var value: Variant = d["options"]
+	if typeof(value) != TYPE_ARRAY:
+		errors.append("options must be an array")
+		return
+	if value.size() < 1 or value.size() > 3:
+		errors.append("options must contain 1 to 3 items")
+	var seen: Array = []
+	for index in value.size():
+		var item: Variant = value[index]
+		if typeof(item) != TYPE_STRING or not CHAT_APPROVAL_OPTIONS.has(str(item)):
+			errors.append("options[%d] is not a known decision" % index)
+		elif seen.has(str(item)):
+			errors.append("options[%d] is duplicated" % index)
+		else:
+			seen.append(str(item))
+
+
+static func _check_resource_array(
+	d: Dictionary, name: String, max_items: int, errors: Array
+) -> void:
+	var value: Variant = d[name]
+	if typeof(value) != TYPE_ARRAY:
+		errors.append("%s must be an array" % name)
+		return
+	if value.size() > max_items:
+		errors.append("%s has too many items" % name)
+	for index in value.size():
+		var item: Variant = value[index]
+		if typeof(item) != TYPE_STRING or not _matches(str(item), RESOURCE_PATH_PATTERN):
+			errors.append("%s[%d] has invalid format" % [name, index])
+
+
+static func _check_nullable_string(
+	d: Dictionary, name: String, max_length: int, errors: Array
+) -> void:
+	if not d.has(name) or typeof(d[name]) == TYPE_NIL:
+		return
+	var value: Variant = d[name]
+	if typeof(value) != TYPE_STRING:
+		errors.append("%s must be a string or null" % name)
+	elif str(value).length() > max_length:
+		errors.append("%s is too long" % name)
+
+
+static func _check_number_field(
+	d: Dictionary, name: String, minimum: float, errors: Array, integer_only: bool
+) -> void:
+	if not d.has(name):
+		return
+	var value: Variant = d[name]
+	if typeof(value) != TYPE_INT and typeof(value) != TYPE_FLOAT:
+		errors.append("%s must be a number" % name)
+		return
+	var number := float(value)
+	if integer_only and floor(number) != number:
+		errors.append("%s must be an integer" % name)
+	elif number < minimum:
+		errors.append("%s must be >= %s" % [name, str(minimum)])
+
+
+static func _check_required_integer(
+	d: Dictionary, name: String, minimum: int, errors: Array
+) -> void:
+	if not d.has(name):
+		errors.append("missing required field: %s" % name)
+		return
+	_check_integer_field(d, name, minimum, errors)
 
 
 static func _check_pattern_or_null(d: Dictionary, name: String, pattern: String, errors: Array) -> void:

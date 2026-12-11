@@ -160,6 +160,7 @@ class DemoGameService:
         builds: Any | None = None,
         artifacts: Any | None = None,
         releases: Any | None = None,
+        tasks: Any | None = None,
     ) -> None:
         self._database = database
         self._clock = clock
@@ -167,6 +168,7 @@ class DemoGameService:
         self._builds = builds
         self._artifacts = artifacts
         self._releases = releases
+        self._tasks = tasks
 
     # ------------------------------------------------------------------ seed
 
@@ -529,7 +531,19 @@ class DemoGameService:
             )
             await DemoAcceptanceReportRepository(session).add(report)
             await session.flush()
-            return _report_dict(report)
+            report_view = _report_dict(report)
+        if decision == DECISION_REJECTED and self._tasks is not None:
+            # 拒绝验收必须真正创建修复任务，而不是只记一个标题。
+            task = await self._tasks.create(
+                project_id=project_id,
+                title=follow_up_title.strip(),
+                description=summary,
+                task_type="BUG_FIX",
+                priority="HIGH",
+                created_by=reviewer,
+            )
+            report_view["follow_up_task_id"] = task.task_id
+        return report_view
 
     # ----------------------------------------------------------------- report
 

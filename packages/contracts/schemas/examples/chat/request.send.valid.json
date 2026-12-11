@@ -1,0 +1,7 @@
+{
+  "content": "帮我看看玩家移动逻辑，并给出改动建议。",
+  "client_message_id": "req_client_0001",
+  "referenced_files": ["res://scripts/player.gd"],
+  "model": null,
+  "budget": {"max_tokens": 8000, "max_cost": 0.2}
+}

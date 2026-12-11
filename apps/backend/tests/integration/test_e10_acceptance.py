@@ -175,7 +175,7 @@ async def test_build_to_local_delivery_closed_loop(tmp_path: Path) -> None:
             project_id=project_id,
             artifact_id=artifact.artifact_id,
             release_candidate_id=candidate.release_candidate_id,
-            checks=[{"name": "launch", "status": "PASSED"}],
+            checks=[{"name": "launch", "status": "PASSED", "evidence_reference": "ev-launch"}],
         )
         validation = await candidates.validate_candidate(candidate.release_candidate_id)
         assert validation.ready is True

@@ -5,7 +5,15 @@ from __future__ import annotations
 import pytest
 
 from core.errors import ConfigError
-from infrastructure.secrets import KeyringSecretStore, redact, require_secret
+from infrastructure.secrets import (
+    SOURCE_ENV,
+    SOURCE_STORE,
+    EnvFirstSecretStore,
+    KeyringSecretStore,
+    mask_secret,
+    redact,
+    require_secret,
+)
 
 
 class MemorySecretStore:
@@ -58,3 +66,59 @@ def test_keyring_dependency_available() -> None:
     keyring = pytest.importorskip("keyring")
 
     assert KeyringSecretStore()._keyring() is keyring
+
+
+def test_env_first_falls_back_to_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    base = MemorySecretStore()
+    base.set("deepseek.api_key", "stored-key")
+    store = EnvFirstSecretStore(base, {"deepseek.api_key": "DEEPSEEK_API_KEY"})
+
+    assert store.get("deepseek.api_key") == "stored-key"
+    assert store.source("deepseek.api_key") == SOURCE_STORE
+
+
+def test_env_first_env_wins_before_save(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "env-key")
+    base = MemorySecretStore()
+    store = EnvFirstSecretStore(base, {"deepseek.api_key": "DEEPSEEK_API_KEY"})
+
+    assert store.get("deepseek.api_key") == "env-key"
+    assert store.source("deepseek.api_key") == SOURCE_ENV
+
+
+def test_saved_key_overrides_stale_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """用户在界面保存新 Key 后，旧环境变量不得继续遮蔽。"""
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "stale-env-key")
+    base = MemorySecretStore()
+    store = EnvFirstSecretStore(base, {"deepseek.api_key": "DEEPSEEK_API_KEY"})
+
+    store.set("deepseek.api_key", "new-saved-key")
+
+    assert store.get("deepseek.api_key") == "new-saved-key"
+    assert store.source("deepseek.api_key") == SOURCE_STORE
+    assert store.describe("deepseek.api_key") == {
+        "name": "deepseek.api_key",
+        "configured": True,
+        "source": SOURCE_STORE,
+        "masked": "****-key",
+    }
+
+
+def test_delete_restores_env_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "env-key")
+    base = MemorySecretStore()
+    store = EnvFirstSecretStore(base, {"deepseek.api_key": "DEEPSEEK_API_KEY"})
+    store.set("deepseek.api_key", "saved-key")
+
+    store.delete("deepseek.api_key")
+
+    assert store.get("deepseek.api_key") == "env-key"
+    assert store.source("deepseek.api_key") == SOURCE_ENV
+
+
+def test_mask_secret_never_returns_full_value() -> None:
+    assert mask_secret(None) == ""
+    assert mask_secret("abcd") == "****"
+    assert mask_secret("sk-033c51d15a8c43908d0d770cd117f39d") == "****f39d"
