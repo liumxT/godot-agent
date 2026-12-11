@@ -113,7 +113,7 @@ docs-links:      [checkout, Check Markdown relative links (E13-B11 gate), Upload
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
-| 远端 GitHub Actions 实际运行 | 🔶 首轮发现跨平台缺口，已修复待复跑 | 首轮（`run 48732596063`）4 个 job 均失败，暴露出 6 处本地 Windows 无法发现的问题，已全部修复（见 §9）；第二轮（`run 48735847962`）`Documentation links` 与 `Godot plugin checks` 已 PASS，`Backend checks` / `Windows installer smoke` 的剩余问题已修复，等待推送后复跑确认 |
+| 远端 GitHub Actions 实际运行 | ✅ PASS | [run 48738325006](https://github.com/liumxT/godot-agent/actions/runs/48738325006)（提交 `9eea532`）：`Backend checks`、`Godot plugin checks`、`Documentation links`、`Windows installer smoke` 四个 job 全部 success；证据 artifact `ci-report`、`godot-probe-evidence`、`doc-links-report`、`installer-smoke-evidence` 均已上传 |
 | CI 中 Inno Setup 版本 | 低风险 | 本机用 Inno Setup 7.1.1 验证；CI 经 `choco install innosetup` 安装（当前为 6.x/7.x），ISS 未使用版本特有语法 |
 | 健康检查端口 | 已知 | `Start-Backend.cmd` 固定 8877；若 CI 机器该端口被占用会失败而不是误判（脚本校验 `/health` 的 `service` 字段） |
 | 文档链接的锚点有效性 | 未覆盖 | 仅校验文件存在与大小写，不校验 `#heading` 是否真实存在 |
@@ -130,7 +130,7 @@ docs-links:      [checkout, Check Markdown relative links (E13-B11 gate), Upload
 
 | 验收标准 | 结果 | 证据 |
 | --- | --- | --- |
-| 新增 CI job 全绿 | ✅（本地等价流程） | `ci.yml` 新增 `docs-links`、`installer-smoke`；本地实跑安装器冒烟 PASS、链接检查 PASS；远端结果待推送确认 |
+| 新增 CI job 全绿 | ✅ | [run 48738325006](https://github.com/liumxT/godot-agent/actions/runs/48738325006) 四个 job 全部 success；本地实跑安装器冒烟 PASS、链接检查 PASS |
 | 链接断链数为 0 | ✅ | 121 个文件、356 条站内链接、断链 0；`artifacts/doc-links.json` 状态 PASS |
 | Windows 安装器构建 | ✅ | `ISCC` 成功产出 37.6 MB 安装包，SHA256 已入证据 |
 | 静默安装 + 健康检查 | ✅ | 安装退出码 0；`/health` HEALTHY，迁移 `000035` |
@@ -161,4 +161,8 @@ docs-links:      [checkout, Check Markdown relative links (E13-B11 gate), Upload
 | 安装器冒烟 | PASS（静默安装 0、迁移 `000035`、HEALTHY、卸载 0 且保留数据） |
 | `ruff check` / `format --check` | All checks passed / 3 files already formatted |
 
-远端复跑仍需推送后确认；本地 Windows 上 E11 真实导出用例仍会执行（仅在 Linux 上跳过）。
+本地 Windows 上 E11 真实导出用例仍会执行（仅在 Linux 上跳过）。
+
+第三轮（`9eea532`，[run 48738325006](https://github.com/liumxT/godot-agent/actions/runs/48738325006)）：
+`Backend checks`、`Godot plugin checks`、`Documentation links`、`Windows installer smoke`
+全部 success，B-09/B-10/B-11 的 CI 门禁在远端闭环。

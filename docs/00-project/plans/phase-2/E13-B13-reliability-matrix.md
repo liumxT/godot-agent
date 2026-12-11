@@ -113,10 +113,10 @@
 | Project Intelligence | 索引、隔离、一致性 | 无本轮证据 | NO EVIDENCE | 未进入本轮 Backlog |
 | Godot Editor Plugin | 插件生命周期、桥接 | 本轮未启动 Godot；`bridge.connections=0` | NO EVIDENCE（本轮） | 历史 P6 验收不等同本轮长稳 |
 | WebSocket / Editor Bridge | 断线重连、fencing、事件确认 | 指标可采集，但无连接负载 | NO EVIDENCE | 归属 B-06 |
-| Verification / QA | 证据完整性与门禁 | 无本轮证据 | NO EVIDENCE | 归属 B-10 |
-| Build / Release | 构建可重复、产物完整 | B-11：PyInstaller + Inno Setup 构建与安装布局断言通过 | PASS（构建/布局） | 远端 CI 未确认 |
+| Verification / QA | 证据完整性与门禁 | B-10：探针用例数断言 + SHA 绑定证据上传，远端 4 个 artifact 均存在 | PASS（证据门禁） | 视觉/音频人工验收不在范围 |
+| Build / Release | 构建可重复、产物完整 | B-11：PyInstaller + Inno Setup 构建与安装布局断言通过 | PASS（构建/布局） | 远端 CI 已确认（run 48738325006） |
 | Installer / Updater | 安装、升级、回滚、备份恢复 | B-11：静默安装、迁移 `000035`、`/health` HEALTHY、卸载保留数据 | PASS（安装/卸载） | 升级与回滚见 B-14 |
-| CI/CD | 质量门禁与证据归档 | 无本轮证据 | NO EVIDENCE | 归属 B-09 / B-10 |
+| CI/CD | 质量门禁与证据归档 | B-09/B-10/B-11：4 个 job 全绿（run 48738325006） | PASS | 24h 长稳见 B-13 |
 
 ### 4.2 Backlog 证据映射
 
@@ -130,9 +130,9 @@
 | B-06 | 待开始 | 无 | 断线重连 / 恢复未执行 |
 | B-07 | 待开始 | 无 | 安全回归未执行 |
 | B-08 | 待开始 | 无 | 更新签名未评估 |
-| B-09 | 待开始 | 无 | CI Godot 注入未完成 |
-| B-10 | 待开始 | 无 | 证据/探针门禁未完成 |
-| B-11 | ✅ 已完成（2026-12-11） | [E13-B11-installer-docs-gate.md](E13-B11-installer-docs-gate.md)；`artifacts/installer-smoke.json`、`artifacts/doc-links.json` | 远端 Actions 待推送确认 |
+| B-09 | ✅ 已完成（2026-12-11） | [E13-B09-ci-godot-gate.md](E13-B09-ci-godot-gate.md)；CI `ci-report`、`godot-probe-evidence` | 远端 `Backend checks` / `Godot plugin checks` PASS |
+| B-10 | ✅ 已完成（2026-12-11） | [E13-B10-evidence-probe-gate.md](E13-B10-evidence-probe-gate.md)；4 个证据 artifact | 远端证据上传与用例数断言通过 |
+| B-11 | ✅ 已完成（2026-12-11） | [E13-B11-installer-docs-gate.md](E13-B11-installer-docs-gate.md)；`installer-smoke-evidence`、`doc-links-report` | 远端 4 个 job 全绿（run 48738325006） |
 | B-12 | ✅ 已完成（2026-12-11） | [E13-B12-sqlite-concurrency.md](E13-B12-sqlite-concurrency.md)，基线 0 BUSY | 令牌 |
 | B-13 | 进行中 | 本矩阵 + [长稳报告](E13-B13-long-run-stability.md) | 缩短时长，24h 未执行 |
 | B-14 | 待开始 | 无 | 迁移失败 / 备份恢复未演练 |

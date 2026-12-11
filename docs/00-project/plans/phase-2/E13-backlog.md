@@ -43,9 +43,9 @@
 
 | ID | 关联风险 | 任务 | 实施要点 | 验收标准 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| B-09 | R-05 | CI 注入 Godot 并消除 SKIP | 后端 job 设置 `GODOT_BIN` 指向下载的二进制，或拆分独立 job 执行 `check_all` 的 Godot 阶段 | CI 报告中 Godot 阶段为 PASS，无 SKIP | ✅ 已完成（2026-12-11，backend job 下载 Godot 并注入 `GODOT_BIN` + `CHECK_ALL_REQUIRE_GODOT=1` 严格模式；本地两 Godot 阶段实跑通过、Bridge 102/102 passed，全量单元 680 通过；远端 Actions 结果待推送确认；报告见 [E13-B09-ci-godot-gate.md](E13-B09-ci-godot-gate.md)） |
-| B-10 | R-06、R-07 | 证据与探针门禁 | 证据产物缺失即失败；探针输出执行用例数并断言；结果与提交 SHA 绑定归档 | 缺少证据时 CI 失败；用例数不足时失败 | ✅ 已完成（2026-12-11，新增 `godot_probe.py` 断言用例数下限（契约 50/E3 102）并写 SHA 绑定证据；两个证据上传改 `if-no-files-found: error`；`check_all` 复用同一判定并记录提交 SHA；单测 690 通过，本地正反向验证通过；远端 Actions 待推送确认；报告见 [E13-B10-evidence-probe-gate.md](E13-B10-evidence-probe-gate.md)） |
-| B-11 | — | 安装器冒烟与文档链接检查 | Windows 安装器构建 + 静默安装 + 健康检查 + 卸载保留数据；Markdown 相对链接校验 | 新增 CI job 全绿；链接断链数为 0 | ✅ 已完成（2026-12-11，新增 `installer-smoke`（Windows）与 `docs-links`（Linux）两个 CI job；本地安装器冒烟 PASS（迁移 `000035`、`/health` HEALTHY、卸载保留数据），文档 121 文件/356 条站内链接断链 0，全量单元 701 通过；远端 `Documentation links`、`Godot plugin checks` 已 PASS，首轮暴露的 6 处跨平台缺口已修复、待推送复跑确认；报告见 [E13-B11-installer-docs-gate.md](E13-B11-installer-docs-gate.md)） |
+| B-09 | R-05 | CI 注入 Godot 并消除 SKIP | 后端 job 设置 `GODOT_BIN` 指向下载的二进制，或拆分独立 job 执行 `check_all` 的 Godot 阶段 | CI 报告中 Godot 阶段为 PASS，无 SKIP | ✅ 已完成（2026-12-11，backend job 下载 Godot 并注入 `GODOT_BIN` + `CHECK_ALL_REQUIRE_GODOT=1` 严格模式；本地两 Godot 阶段实跑通过、Bridge 102/102 passed；远端 `Backend checks` 与 `Godot plugin checks` 均 PASS（run 48738325006）；报告见 [E13-B09-ci-godot-gate.md](E13-B09-ci-godot-gate.md)） |
+| B-10 | R-06、R-07 | 证据与探针门禁 | 证据产物缺失即失败；探针输出执行用例数并断言；结果与提交 SHA 绑定归档 | 缺少证据时 CI 失败；用例数不足时失败 | ✅ 已完成（2026-12-11，新增 `godot_probe.py` 断言用例数下限（契约 50/E3 102）并写 SHA 绑定证据；证据上传改 `if-no-files-found: error`；`check_all` 复用同一判定并记录提交 SHA；远端 4 个证据 artifact 均上传成功（run 48738325006）；报告见 [E13-B10-evidence-probe-gate.md](E13-B10-evidence-probe-gate.md)） |
+| B-11 | — | 安装器冒烟与文档链接检查 | Windows 安装器构建 + 静默安装 + 健康检查 + 卸载保留数据；Markdown 相对链接校验 | 新增 CI job 全绿；链接断链数为 0 | ✅ 已完成（2026-12-11，新增 `installer-smoke`（Windows）与 `docs-links`（Linux）两个 CI job；远端四个 job 全部 success（run 48738325006），`installer-smoke-evidence`、`doc-links-report` 已上传；本地安装器冒烟 PASS（迁移 `000035`、`/health` HEALTHY、卸载保留数据），文档 121 文件/356 条站内链接断链 0；报告见 [E13-B11-installer-docs-gate.md](E13-B11-installer-docs-gate.md)） |
 
 ---
 
