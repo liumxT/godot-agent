@@ -113,7 +113,7 @@ docs-links:      [checkout, Check Markdown relative links (E13-B11 gate), Upload
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
-| 远端 GitHub Actions 实际运行 | ✅ PASS | [run 48738325006](https://github.com/liumxT/godot-agent/actions/runs/48738325006)（提交 `9eea532`）：`Backend checks`、`Godot plugin checks`、`Documentation links`、`Windows installer smoke` 四个 job 全部 success；证据 artifact `ci-report`、`godot-probe-evidence`、`doc-links-report`、`installer-smoke-evidence` 均已上传 |
+| 远端 GitHub Actions 实际运行 | ✅ PASS | [run 48738325006](https://github.com/liumxT/godot-agent/actions/runs/48738325006)（代码提交 `9eea532`）与 [run 48740743540](https://github.com/liumxT/godot-agent/actions/runs/48740743540)（文档提交 `2b60869`）连续两轮四个 job 全部 success；证据 artifact `ci-report`、`godot-probe-evidence`、`doc-links-report`、`installer-smoke-evidence` 均已上传 |
 | CI 中 Inno Setup 版本 | 低风险 | 本机用 Inno Setup 7.1.1 验证；CI 经 `choco install innosetup` 安装（当前为 6.x/7.x），ISS 未使用版本特有语法 |
 | 健康检查端口 | 已知 | `Start-Backend.cmd` 固定 8877；若 CI 机器该端口被占用会失败而不是误判（脚本校验 `/health` 的 `service` 字段） |
 | 文档链接的锚点有效性 | 未覆盖 | 仅校验文件存在与大小写，不校验 `#heading` 是否真实存在 |
