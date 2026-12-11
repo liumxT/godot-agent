@@ -22,6 +22,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -329,6 +330,11 @@ def write_report(result: SmokeResult, path: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows CI 控制台默认 cp1252，中文日志会触发 UnicodeEncodeError。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Windows 安装器静默安装/健康检查/卸载冒烟")
     parser.add_argument("--installer", type=Path, required=True, help="安装器 exe 路径")
     parser.add_argument(

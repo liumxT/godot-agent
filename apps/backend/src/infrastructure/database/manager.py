@@ -109,6 +109,11 @@ def backup_database(settings: Settings, backup_dir: Path | None = None) -> Path 
     target_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     target = target_dir / f"{source.stem}-{stamp}.db"
+    # 同一秒内连续备份（如升级立即失败后重试）会撞名，追加序号避免覆盖前一份备份。
+    counter = 1
+    while target.exists():
+        target = target_dir / f"{source.stem}-{stamp}-{counter}.db"
+        counter += 1
 
     with (
         closing(sqlite3.connect(source)) as source_conn,

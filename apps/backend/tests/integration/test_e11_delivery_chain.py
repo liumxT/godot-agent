@@ -379,7 +379,10 @@ async def test_demo_change_set_verification_context_and_acceptance(tmp_path: Pat
         assert system_report["coverage"]["criteria_met_ratio"] >= 0.0
 
 
-@pytest.mark.skipif(not GODOT.is_file(), reason="本机缺少通过白名单的 Godot 可执行文件")
+@pytest.mark.skipif(
+    not GODOT.is_file() or os.name != "nt",
+    reason="真实导出依赖 Windows 导出模板，仅在 Windows + 通过白名单的 Godot 上执行",
+)
 @pytest.mark.asyncio
 async def test_real_build_artifact_and_local_delivery(tmp_path: Path) -> None:
     async with _running(tmp_path, "e11build.db") as app:

@@ -113,7 +113,7 @@ docs-links:      [checkout, Check Markdown relative links (E13-B11 gate), Upload
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
-| 远端 GitHub Actions 实际运行 | UNKNOWN | 本机无法触发；推送后需确认 `Documentation links` 与 `Windows installer smoke` 两个 job 全绿且证据 artifact 存在 |
+| 远端 GitHub Actions 实际运行 | 🔶 首轮发现跨平台缺口，已修复待复跑 | 首轮（`run 48732596063`）4 个 job 均失败，暴露出 6 处本地 Windows 无法发现的问题，已全部修复（见 §9）；第二轮（`run 48735847962`）`Documentation links` 与 `Godot plugin checks` 已 PASS，`Backend checks` / `Windows installer smoke` 的剩余问题已修复，等待推送后复跑确认 |
 | CI 中 Inno Setup 版本 | 低风险 | 本机用 Inno Setup 7.1.1 验证；CI 经 `choco install innosetup` 安装（当前为 6.x/7.x），ISS 未使用版本特有语法 |
 | 健康检查端口 | 已知 | `Start-Backend.cmd` 固定 8877；若 CI 机器该端口被占用会失败而不是误判（脚本校验 `/health` 的 `service` 字段） |
 | 文档链接的锚点有效性 | 未覆盖 | 仅校验文件存在与大小写，不校验 `#heading` 是否真实存在 |
@@ -135,3 +135,30 @@ docs-links:      [checkout, Check Markdown relative links (E13-B11 gate), Upload
 | Windows 安装器构建 | ✅ | `ISCC` 成功产出 37.6 MB 安装包，SHA256 已入证据 |
 | 静默安装 + 健康检查 | ✅ | 安装退出码 0；`/health` HEALTHY，迁移 `000035` |
 | 卸载保留数据 | ✅ | 卸载退出码 0，安装目录删除、用户数据标记保留 |
+
+## 9. 远端 CI 首轮结果与跨平台修复
+
+首轮推送（`2fef97e`，[run 48732596063](https://github.com/liumxT/godot-agent/actions/runs/48732596063)）
+4 个 job 全部失败，暴露出 6 处只在 Linux/CI 环境出现的问题。逐项定位并修复如下：
+
+| # | Job | Failure | 根因 | 修复 |
+| --- | --- | --- | --- | --- |
+| 1 | `docs-links` | `SyntaxError` | `except (A, B)` 被 ruff 按 `target-version=py314` 折叠为 3.14 的 PEP 758 语法，而 job 用系统 Python 3.12 | 改为 `errors="replace"` + 仅捕获 `OSError`，兼容 3.12 |
+| 2 | `backend` | 敏感文件阶段失败 | 测试字面量 `sk-...` 命中“疑似凭证”规则（此前文件未提交，扫描依赖 `git ls-files`） | 测试中拆分字符串拼接，断言值不变 |
+| 3 | `backend` | 迁移备份演练失败（期望 2 份备份，实际 1 份） | 备份文件名精确到秒，同一秒内连续两次备份同名覆盖 | `backup_database` 撞名时追加序号，保证每次备份独立 |
+| 4 | `backend` | E11 交付链路真实构建失败 | 用例注册 Windows 导出预设，Linux 上无 Windows 导出模板 | 该用例标记为 Windows-only（`os.name == "nt"` 且 Godot 可用） |
+| 5 | `godot` | E3 连接失败用例失败 | Linux 对关闭端口立即 RST，`WebSocketPeer` 无关闭码（`-1/0`），客户端落到 1011；Windows 走超时路径得到 4408 | 握手阶段收到无关闭码的 CLOSE 统一映射为 4408，跨平台语义一致 |
+| 6 | `installer-smoke` | Inno Setup 编译失败；冒烟输出 `UnicodeEncodeError` | CI 的 Inno Setup 6.7.1 不再自带 `ChineseSimplified.isl`；Windows 控制台为 cp1252 | 语言与中文自定义消息改为 ISPP `FileExists` 条件包含（缺失回退英文，本地已验证两分支可编译）；脚本启动时把 stdout/stderr 切到 UTF-8 |
+
+第二轮（`bec5a3d`，`run 48735847962`）：`Documentation links` PASS（121 文件、356 条链接、0 断链），
+`Godot plugin checks` PASS（契约 50、E3 102，无 SKIP）；`Backend checks` 仍因 #2/#3/#4 失败，
+`Windows installer smoke` 因 #6 的输出编码失败。上述问题修复后本地重跑：
+
+| 验证 | 结果 |
+| --- | --- |
+| `stage_sensitive_files` | PASS（扫描 1301 个文件，无凭证） |
+| `test_secrets.py` + `test_e13_migration_backup_drill.py` + `test_e11_delivery_chain.py` | 15 passed |
+| 安装器冒烟 | PASS（静默安装 0、迁移 `000035`、HEALTHY、卸载 0 且保留数据） |
+| `ruff check` / `format --check` | All checks passed / 3 files already formatted |
+
+远端复跑仍需推送后确认；本地 Windows 上 E11 真实导出用例仍会执行（仅在 Linux 上跳过）。
